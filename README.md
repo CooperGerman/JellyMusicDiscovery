@@ -45,12 +45,18 @@ they're not in your library yet.
   Local artists and albums without playable local tracks can also appear in
   discovery, alongside their unchanged library cards. Search results are cached
   in the browser for five minutes; use the discovery row's refresh button to
-  check for library or Lidarr changes sooner.
+  check for library or Lidarr changes sooner. The discovery row shows a
+  loading indicator while searching, then displays results as Lidarr status
+  checks complete. Request buttons are disabled until their status is checked.
+  Discovery cards are informational rather than navigable; use their request
+  buttons to request an artist or album through Lidarr. Requesting a song
+  requests its album.
 
 
 ### 2. Play any music — even music you don't currently have in your library
-Hit Play on a discovery result and it plays instantly, with no
-download wait. Under the hood:
+Discovery tracks can be streamed without a download wait in supported
+playback contexts, such as discovery playlists. The Jellyfin Web search row
+described above is request-only. Under the hood:
 - The plugin redirects the player to `ytmusic-stream-server`, which
   uses **`yt-dlp`** (the youtube-dl successor) to find the matching
   track on YouTube Music, extract a direct audio CDN URL, and 302 the
