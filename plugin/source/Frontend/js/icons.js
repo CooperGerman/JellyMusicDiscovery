@@ -1,18 +1,25 @@
-// Adds explicit Lidarr request actions to discovery cards in Jellyfin Web.
+// Renders one stable, plugin-owned search row and adds Lidarr actions to its cards.
 
 (function () {
   const STUB_TAG = 'mdiscover-stub';
-  const PENDING_CLASS = 'mdiscover-pending';
-  const POLL_INTERVAL_MS = 800;
+  const SEARCH_DEBOUNCE_MS = 200;
+  const SEARCH_RESULT_LIMIT = 100;
   const BUTTON_CLASS = 'mdiscover-request-button';
   const STYLE_ID = 'mdiscover-request-styles';
   const SEARCH_SECTION_CLASS = 'mdiscover-search-section';
   const SEARCH_SECTION_TITLE = 'Discover on JellyMusicDiscovery';
-  const YOUTUBE_SECTION_CLASS = 'mdiscover-youtube-section';
-  const YOUTUBE_SECTION_TITLE = 'Play from YouTube';
-  let lastSearchHash = '';
-  let searchGroupingQueued = false;
+
   let searchGeneration = 0;
+  let searchTimer = null;
+  let scheduledQuery = '';
+  let inFlightQuery = '';
+  let inFlightGeneration = 0;
+  let failedQuery = '';
+  let renderedQuery = '';
+  let renderedCount = 0;
+  let sourceSyncQueued = false;
+  let observedSearchPage = null;
+  let searchPageObserver = null;
 
   function getApi() {
     return window.ApiClient ?? null;
@@ -31,40 +38,52 @@
     style.id = STYLE_ID;
     style.textContent = `
       .mdiscover-request-host { position: relative !important; }
-      .${PENDING_CLASS} { visibility: hidden !important; }
       .mdiscover-lidarr-status {
-        position: absolute; z-index: 25; top: 6px; left: 6px;
-        display: inline-flex; align-items: center; gap: 5px; max-width: calc(100% - 12px);
-        padding: 4px 7px; border-radius: 4px; color: #fff;
-        background: rgba(18, 18, 24, 0.88); font-size: 11px; font-weight: 650;
-        line-height: 1.2; pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,0.8);
+        position: absolute; z-index: 25; top: 6px; right: 6px;
+        display: inline-flex; align-items: center; justify-content: center;
+        width: clamp(24px, 12cqw, 32px); height: clamp(24px, 12cqw, 32px);
+        border: 1px solid rgba(255,255,255,0.3); border-radius: 50%; color: #fff;
+        background: rgba(76, 76, 86, 0.94); font-size: 15px; font-weight: 700;
+        line-height: 1; pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,0.8);
+        box-shadow: 0 0 1px rgba(255,255,255,0.4) inset, 0 4px 12px rgba(0,0,0,0.6);
       }
-      .mdiscover-lidarr-status-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .mdiscover-lidarr-status-icon { width: 14px; height: 14px; flex: 0 0 14px; }
-      .mdiscover-lidarr-status[data-state="requested"] { background: rgba(20, 105, 58, 0.94); }
+      .mdiscover-lidarr-status[data-state="requested"],
+      .mdiscover-lidarr-status[data-state="library"] { background: rgba(20, 125, 68, 0.94); }
       .mdiscover-lidarr-status[data-state="matched"],
       .mdiscover-lidarr-status[data-state="unmonitored"] { background: rgba(120, 78, 16, 0.94); }
       .mdiscover-lidarr-status[data-state="no-match"],
       .mdiscover-lidarr-status[data-state="unconfigured"] { background: rgba(150, 35, 40, 0.94); }
-      .mdiscover-lidarr-status[data-state="unavailable"],
-      .mdiscover-lidarr-status[data-state="unknown"] { background: rgba(76, 76, 86, 0.94); }
+      .mdiscover-lidarr-status-icon { width: 1em; height: 1em; }
+      .mdiscover-search-card .cardScalable { container-type: inline-size; }
+      .mdiscover-media-badge {
+        position: absolute; z-index: 24; top: 6px; left: 6px;
+        max-width: calc(100% - 48px); padding: 0.26em 0.7em;
+        border: 1px solid rgba(255,255,255,0.28); border-radius: 999px;
+        color: #fff; font-size: clamp(0.7rem, 6.4cqw, 1rem); font-weight: 700;
+        line-height: 1.2; letter-spacing: 0.08em; text-transform: uppercase;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.45); box-shadow: 0 2px 6px rgba(0,0,0,0.45);
+      }
+      .mdiscover-media-badge[data-type="MusicArtist"] { background: #0f9f6e; }
+      .mdiscover-media-badge[data-type="MusicAlbum"] { background: #3b6fe0; }
+      .mdiscover-media-badge[data-type="Audio"] { background: #d92cb8; }
+      .mdiscover-source-card, .mdiscover-source-row-hidden,
+      .mdiscover-local-duplicate, .mdiscover-empty-discovery,
+      .mdiscover-search-pending { display: none !important; }
+      .searchResults.mdiscover-ordered-results { display: flex; flex-direction: column; }
+      .searchResults.mdiscover-ordered-results > .mdiscover-search-section { order: 1; }
+      .searchResults.mdiscover-ordered-results > .jellyseerr-section { order: 2; }
+      .mdiscover-search-card .cardBox { overflow: visible !important; }
       .mdiscover-requestable-card .cardOverlayContainer [data-action="resume"] {
         display: none !important;
       }
       .mdiscover-request-action {
         position: absolute; z-index: 30; inset: 0;
-        display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px;
+        display: flex; align-items: center; justify-content: center;
         opacity: 0; transition: opacity 0.15s ease-in-out; pointer-events: none;
       }
       .mdiscover-request-host:hover .mdiscover-request-action,
-      .mdiscover-request-host:focus-within .mdiscover-request-action {
-        opacity: 1;
-      }
-      .mdiscover-request-type {
-        color: #fff; background: rgba(18, 18, 24, 0.82); border-radius: 4px;
-        padding: 4px 9px; font-size: 12px; font-weight: 600;
-        text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
-      }
+      .mdiscover-request-host:focus-within .mdiscover-request-action { opacity: 1; }
       .${BUTTON_CLASS} {
         position: static; z-index: auto; left: auto; right: auto; bottom: auto;
         display: flex; align-items: center; justify-content: center; gap: 6px;
@@ -79,6 +98,7 @@
       .${BUTTON_CLASS}[data-lidarr-state="unavailable"],
       .${BUTTON_CLASS}[data-lidarr-state="unknown"] { background: #555560; }
       .${BUTTON_CLASS}-icon { width: 16px; height: 16px; flex-shrink: 0; fill: currentColor; }
+      .mdiscover-search-error { padding: 1em; opacity: 0.8; }
     `;
     document.head.appendChild(style);
   }
@@ -127,24 +147,41 @@
     icon.className = 'mdiscover-lidarr-status-icon';
     icon.setAttribute('aria-hidden', 'true');
     icon.textContent = presentation.symbol;
-    const label = document.createElement('span');
-    label.className = 'mdiscover-lidarr-status-label';
-    label.textContent = presentation.label;
-    element.replaceChildren(icon, label);
+    element.replaceChildren(icon);
   }
 
-  function decorate(card, item, lidarrStatus) {
+  function decorate(card, item, lidarrStatus, isLocalArtist = false) {
     if (card.dataset.mdiscoverDecorated === '1') return;
-    lidarrStatus = normalizeLidarrStatus(lidarrStatus);
     const kind = requestKind(item.type);
     if (!kind) return;
 
     installStyles();
     card.dataset.mdiscoverDecorated = '1';
+    const imageContainer = card.querySelector('.cardImageContainer');
+    if (imageContainer) {
+      const typeBadge = document.createElement('span');
+      typeBadge.className = 'mdiscover-media-badge';
+      typeBadge.dataset.type = item.type;
+      typeBadge.textContent = requestTypeLabel(item.type);
+      imageContainer.appendChild(typeBadge);
+    }
+
+    if (isLocalArtist) {
+      const statusBadge = document.createElement('span');
+      statusBadge.className = 'mdiscover-lidarr-status';
+      statusBadge.dataset.state = 'library';
+      statusBadge.title = 'In your Jellyfin library';
+      statusBadge.setAttribute('aria-label', statusBadge.title);
+      const icon = document.createElement('span');
+      icon.className = 'mdiscover-lidarr-status-icon';
+      icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = '✓';
+      statusBadge.appendChild(icon);
+      (imageContainer ?? card.querySelector('.cardBox') ?? card).appendChild(statusBadge);
+      return;
+    }
+
     card.classList.add('mdiscover-requestable-card');
-    // Match Jellyfin Enhanced's proven pattern: anchor absolutely-positioned
-    // overlay buttons to .cardBox (the outer wrapper), not .cardScalable (the
-    // inner image-scaling box, which clips/transforms its own content).
     const host = card.querySelector('.cardBox') ?? card;
     host.style.position = 'relative';
     host.classList.add('mdiscover-request-host');
@@ -152,7 +189,7 @@
     const statusBadge = document.createElement('span');
     statusBadge.className = 'mdiscover-lidarr-status';
     renderLidarrStatus(statusBadge, lidarrStatus);
-    host.appendChild(statusBadge);
+    (imageContainer ?? host).appendChild(statusBadge);
 
     const button = document.createElement('button');
     button.type = 'button';
@@ -164,11 +201,6 @@
     const label = lidarrStatus?.monitored ? 'Requested'
       : definiteNoMatch || unavailableConfiguration ? 'Unavailable'
         : 'Request';
-    const action = document.createElement('div');
-    action.className = 'mdiscover-request-action';
-    const typeLabel = document.createElement('span');
-    typeLabel.className = 'mdiscover-request-type';
-    typeLabel.textContent = requestTypeLabel(item.type);
     const iconSvg = '<svg class="' + BUTTON_CLASS + '-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a1 1 0 0 1 1 1v9.59l2.3-2.3a1 1 0 1 1 1.4 1.42l-4 4a1 1 0 0 1-1.4 0l-4-4a1 1 0 1 1 1.4-1.42l2.3 2.3V4a1 1 0 0 1 1-1zM5 19a1 1 0 0 1 1-1h12a1 1 0 1 1 0 2H6a1 1 0 0 1-1-1z"/></svg>';
     button.innerHTML = iconSvg + '<span>' + label + '</span>';
     button.setAttribute('aria-label', kind === 'artist' ? 'Request artist' : 'Request album');
@@ -213,7 +245,10 @@
         toast(message);
       }
     });
-    action.append(typeLabel, button);
+
+    const action = document.createElement('div');
+    action.className = 'mdiscover-request-action';
+    action.appendChild(button);
     host.appendChild(action);
   }
 
@@ -223,48 +258,6 @@
     el.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);padding:10px 16px;background:#222;color:#fff;border-radius:6px;z-index:10000;font-size:14px;';
     document.body.appendChild(el);
     setTimeout(() => el.remove(), 3500);
-  }
-
-  function createSearchSection(searchResults, sectionClass, title) {
-    const template = searchResults.querySelector('.verticalSection:not(.jellyseerr-section):not(.' + SEARCH_SECTION_CLASS + '):not(.' + YOUTUBE_SECTION_CLASS + ')');
-    const templateScroller = template?.querySelector('[is="emby-scroller"]');
-    const templateItems = templateScroller?.querySelector('.itemsContainer');
-    const headingTemplate = template?.querySelector('h2');
-    if (!template || !templateScroller || !templateItems || !headingTemplate) return null;
-
-    const section = template.cloneNode(false);
-    section.classList.add(sectionClass);
-    section.dataset.mdiscoverSearchSection = '1';
-    section.hidden = false;
-    section.removeAttribute('hidden');
-
-    const heading = headingTemplate.cloneNode(false);
-    heading.textContent = title;
-    section.appendChild(heading);
-
-    const scrollButtons = template.querySelector('[is="emby-scrollbuttons"]');
-    if (scrollButtons) section.appendChild(scrollButtons.cloneNode(true));
-
-    const scroller = templateScroller.cloneNode(true);
-    const items = scroller.querySelector('.itemsContainer');
-    if (!items) return null;
-    items.replaceChildren();
-    items.removeAttribute('style');
-    section.appendChild(scroller);
-    return section;
-  }
-
-  function hideEmptySearchRows(rows) {
-    rows.forEach(row => {
-      const hasLocalCards = [...row.querySelectorAll('.card[data-id]')]
-        .some(card => card.dataset.mdiscoverResult !== '1' && !card.classList.contains(PENDING_CLASS));
-      row.hidden = !hasLocalCards;
-      if (hasLocalCards) {
-        delete row.dataset.mdiscoverHiddenRow;
-      } else {
-        row.dataset.mdiscoverHiddenRow = '1';
-      }
-    });
   }
 
   function normalizeItemId(id) {
@@ -289,25 +282,23 @@
     return 100;
   }
 
-  function discoveryRelevanceScore(query, item) {
-    const type = item.Type ?? item.type;
-    const name = item.Name ?? item.name;
-    const typeOrder = type === 'MusicArtist' ? 0 : type === 'Audio' ? 1 : 2;
-    const titleScore = searchNameMatchScore(query, name);
-    if (titleScore < 100) return titleScore * 100 + typeOrder;
-
-    const artistNames = [
-      item.AlbumArtist ?? item.albumArtist,
-      ...(item.Artists ?? item.artists ?? []),
-      ...(item.ArtistItems ?? item.artistItems ?? []).map(artist => artist?.Name ?? artist?.name),
-      ...(item.AlbumArtists ?? item.albumArtists ?? []).map(artist => artist?.Name ?? artist?.name),
-    ];
-    const artistScore = Math.min(100, ...artistNames.map(name => searchNameMatchScore(query, name)));
-    return artistScore < 100 ? 1_000 + artistScore * 100 + typeOrder : 10_000 + typeOrder;
+  function itemArtistNames(item) {
+    return [
+      item.AlbumArtist,
+      ...(item.Artists ?? []),
+      ...(item.ArtistItems ?? []).map(artist => artist?.Name),
+      ...(item.AlbumArtists ?? []).map(artist => artist?.Name),
+    ].filter(Boolean);
   }
 
-  function getSearchQuery() {
-    return new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('query') ?? '';
+  function discoveryRelevanceScore(query, item) {
+    const typeOrder = item.Type === 'MusicArtist' ? 0 : item.Type === 'MusicAlbum' ? 1 : 2;
+    const titleScore = searchNameMatchScore(query, item.Name);
+    const artistScore = Math.min(100, ...itemArtistNames(item).map(name => searchNameMatchScore(query, name)));
+    const matchScore = titleScore < 100
+      ? titleScore
+      : artistScore < 100 ? 10 + artistScore : 100;
+    return typeOrder * 100_000 + matchScore;
   }
 
   async function fetchLidarrStatuses(api, items) {
@@ -318,7 +309,7 @@
         const response = await api.ajax({
           type: 'POST',
           url: api.getUrl('mdiscover/lidarr/status'),
-          data: JSON.stringify(batch.map(entry => entry.item.id)),
+          data: JSON.stringify(batch.map(item => item.Id)),
           contentType: 'application/json',
           dataType: 'json',
         });
@@ -327,306 +318,471 @@
           const status = entry?.status ?? entry?.Status;
           if (id && status) statuses.set(normalizeItemId(id), normalizeLidarrStatus(status));
         });
-      } catch (_) {
-        // Request actions remain available when Lidarr status is unavailable.
+      } catch (error) {
+        console.warn('[JellyMusicDiscovery] Could not load Lidarr search statuses.', error);
       }
     }
     return statuses;
   }
 
-  function isNativeSearchSection(section) {
-    return section?.classList.contains('verticalSection')
-      && !section.classList.contains('jellyseerr-section')
-      && !section.classList.contains(SEARCH_SECTION_CLASS)
-      && !section.classList.contains(YOUTUBE_SECTION_CLASS);
-  }
+  function createSearchSection(searchResults) {
+    const section = document.createElement('div');
+    section.className = `verticalSection emby-scroller-container ${SEARCH_SECTION_CLASS}`;
+    section.dataset.mdiscoverSearchSection = '1';
 
-  function queueSearchGrouping() {
-    if (searchGroupingQueued) return;
-    searchGroupingQueued = true;
-    queueMicrotask(() => {
-      searchGroupingQueued = false;
-      groupSearchResults();
-    });
-  }
+    const title = document.createElement('h2');
+    title.className = 'sectionTitle sectionTitle-cards focuscontainer-x padded-left padded-right';
+    title.textContent = SEARCH_SECTION_TITLE;
+    section.appendChild(title);
 
-  function markPendingDiscoveryCard(card) {
-    if (card.dataset.mdiscoverResult === '1') return false;
-    const hasDiscoveryImage = [...card.querySelectorAll('.cardImageContainer')]
-      .some(image => /[?&]tag=deezer-/i.test(image.style.backgroundImage));
-    if (hasDiscoveryImage) {
-      if (card.classList.contains(PENDING_CLASS)) return false;
-      installStyles();
-      card.classList.add(PENDING_CLASS);
-      return true;
-    } else {
-      if (!card.classList.contains(PENDING_CLASS)) return false;
-      card.classList.remove(PENDING_CLASS);
-      return true;
+    const scroller = document.createElement('div');
+    scroller.setAttribute('is', 'emby-scroller');
+    scroller.className = 'padded-top-focusscale padded-bottom-focusscale emby-scroller';
+    scroller.dataset.horizontal = 'true';
+    scroller.dataset.centerfocus = 'card';
+
+    const items = document.createElement('div');
+    items.setAttribute('is', 'emby-itemscontainer');
+    items.className = 'focuscontainer-x itemsContainer scrollSlider';
+    if (document.querySelector('.alphaPicker-tv')) {
+      items.classList.add('itemsContainer-tv', 'animatedScrollX');
     }
+    scroller.appendChild(items);
+    section.appendChild(scroller);
+
+    const seerrSection = searchResults.querySelector('.jellyseerr-section');
+    if (seerrSection) searchResults.insertBefore(section, seerrSection);
+    else searchResults.appendChild(section);
+    return section;
   }
 
-  function markPendingDiscoveryCards(node) {
-    if (node.nodeType !== Node.ELEMENT_NODE) return false;
-    let changed = false;
-    if (node.matches('.card[data-id]')) changed = markPendingDiscoveryCard(node) || changed;
-    node.querySelectorAll('.card[data-id]').forEach(card => {
-      changed = markPendingDiscoveryCard(card) || changed;
-    });
-    return changed;
-  }
-
-  function loadDiscoveryImages(cards) {
-    cards.forEach(card => {
-      card.querySelectorAll('.cardImageContainer[data-src]').forEach(image => {
-        const source = image.dataset.src;
-        if (!source || image.style.backgroundImage !== 'none') return;
-
-        // Moving cards into the unified row can happen after Jellyfin's
-        // lazy-image observer has scanned them. Load the image explicitly so
-        // client plugins observing the same search DOM do not leave a blank
-        // discovery card.
-        const escapedSource = source.replace(/(["\\])/g, '\\$1');
-        image.style.backgroundImage = `url("${escapedSource}")`;
-        image.classList.remove('lazy-hidden');
-      });
-    });
-  }
-
-  function containsNativeSearchSection(node) {
-    if (node.matches?.('.verticalSection') && isNativeSearchSection(node)) return true;
-    return [...(node.querySelectorAll?.('.verticalSection') ?? [])].some(isNativeSearchSection);
-  }
-
-  const pendingDiscoveryObserver = new MutationObserver(records => {
-    let shouldRegroup = false;
-    records.forEach(record => {
-      if (record.type === 'attributes') {
-        if (record.target.matches('.cardImageContainer')) {
-          const card = record.target.closest('.card[data-id]');
-          if (card) {
-            shouldRegroup = markPendingDiscoveryCard(card) || shouldRegroup;
-            const row = card.closest('.verticalSection');
-            if (isNativeSearchSection(row) && row.hidden && !card.classList.contains(PENDING_CLASS))
-              shouldRegroup = true;
-          }
-        }
-        return;
-      }
-      if (record.removedNodes.length) {
-        const row = record.target.closest?.('.verticalSection');
-        if (isNativeSearchSection(row)) shouldRegroup = true;
-      }
-      record.addedNodes.forEach(node => {
-        shouldRegroup = markPendingDiscoveryCards(node) || shouldRegroup;
-        shouldRegroup = containsNativeSearchSection(node) || shouldRegroup;
-        const cards = node.nodeType === Node.ELEMENT_NODE
-          ? (node.matches('.card[data-id]') ? [node] : [...node.querySelectorAll('.card[data-id]')])
-          : [];
-        shouldRegroup = cards.some(card => {
-          const row = card.closest('.verticalSection');
-          return isNativeSearchSection(row) && row.hidden && !card.classList.contains(PENDING_CLASS);
-        }) || shouldRegroup;
-      });
-    });
-    if (shouldRegroup) queueSearchGrouping();
-  });
-  pendingDiscoveryObserver.observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['style'],
-  });
-  if (markPendingDiscoveryCards(document.documentElement)) queueSearchGrouping();
-
-  function groupSearchResults() {
-    const route = window.location.hash.split('?')[0];
-    if (route !== '#/search') return;
-
+  function getSearchSection() {
     const searchResults = document.querySelector('#searchPage .searchResults');
-    if (!searchResults) return;
-
-    if (lastSearchHash && lastSearchHash !== window.location.hash) {
-      searchResults.querySelector('.' + SEARCH_SECTION_CLASS)?.remove();
-      searchResults.querySelector('.' + YOUTUBE_SECTION_CLASS)?.remove();
-    }
-    lastSearchHash = window.location.hash;
-
-    const rows = [...searchResults.querySelectorAll('.verticalSection:not(.jellyseerr-section):not(.' + SEARCH_SECTION_CLASS + '):not(.' + YOUTUBE_SECTION_CLASS + ')')];
-
-    // Jellyfin keeps library artists in a separate native row, while albums
-    // and songs arrive in the broad Items response. Move those artist cards
-    // into the unified discovery row so an exact artist match leads the row
-    // without duplicating it or requiring the server to violate its type
-    // filter.
-    const nativeArtistCards = rows.flatMap(row =>
-      [...row.querySelectorAll('.card[data-id][data-type="MusicArtist"]')]);
-    nativeArtistCards.forEach(card => {
-      const name = card.querySelector('.textActionButton')?.textContent?.trim() ?? '';
-      card.dataset.mdiscoverNativeArtist = '1';
-      card.dataset.mdiscoverResult = '1';
-      card.dataset.mdiscoverType = 'MusicArtist';
-      card.dataset.mdiscoverRelevance = String(searchNameMatchScore(getSearchQuery(), name) * 100);
-    });
-
-    const discoveryCards = [...new Set([
-      ...searchResults.querySelectorAll('.card[data-mdiscover-result="1"]'),
-      ...nativeArtistCards,
-    ])]
-      .sort((first, second) =>
-        Number(first.dataset.mdiscoverRelevance ?? 100_000)
-        - Number(second.dataset.mdiscoverRelevance ?? 100_000));
-    const youtubeCards = discoveryCards.filter(card => card.dataset.mdiscoverType === 'MusicVideo');
-    const otherDiscoveryCards = discoveryCards.filter(card => card.dataset.mdiscoverType !== 'MusicVideo');
-    hideEmptySearchRows(rows);
-    function updateSection(sectionClass, title, cards) {
-      let section = searchResults.querySelector('.' + sectionClass);
-      if (cards.length === 0) {
-        section?.remove();
-        return;
-      }
-      if (!section) section = createSearchSection(searchResults, sectionClass, title);
-      const items = section?.querySelector('.itemsContainer');
-      if (!section || !items) return;
-
-      cards.forEach(card => {
-        if (card.parentElement === items) return;
-        card.dataset.index = String(items.querySelectorAll('.card[data-id]').length);
-        items.appendChild(card);
-      });
-      loadDiscoveryImages(cards);
-      return section;
-    }
-
-    const discoverySection = updateSection(SEARCH_SECTION_CLASS, SEARCH_SECTION_TITLE, otherDiscoveryCards);
-    const youtubeSection = updateSection(YOUTUBE_SECTION_CLASS, YOUTUBE_SECTION_TITLE, youtubeCards);
-    const orderedSections = [discoverySection, youtubeSection].filter(Boolean);
-    const isSection = child => child.matches('.verticalSection');
-    const currentSections = [...searchResults.children].filter(isSection);
-    const nativeSections = currentSections.filter(section =>
-      !section.classList.contains('jellyseerr-section')
-      && !section.classList.contains(SEARCH_SECTION_CLASS)
-      && !section.classList.contains(YOUTUBE_SECTION_CLASS));
-    const seerrSections = currentSections.filter(section => section.classList.contains('jellyseerr-section'));
-    const desiredSections = [...nativeSections, ...orderedSections, ...seerrSections];
-    const orderIsCorrect = currentSections.length === desiredSections.length
-      && currentSections.every((section, index) => section === desiredSections[index]);
-
-    if (!orderIsCorrect) {
-      desiredSections.forEach((section, index) => {
-        const currentAtIndex = [...searchResults.children].filter(isSection)[index] ?? null;
-        if (currentAtIndex !== section) searchResults.insertBefore(section, currentAtIndex);
-      });
-    }
-    hideEmptySearchRows(rows);
+    if (!searchResults) return null;
+    return searchResults.querySelector('.' + SEARCH_SECTION_CLASS) ?? createSearchSection(searchResults);
   }
 
-  window.addEventListener('hashchange', () => {
-    searchGeneration += 1;
-    queueSearchGrouping();
-  });
-  document.addEventListener('input', event => {
-    if (event.target instanceof Element && event.target.matches('#searchPage #searchTextInput'))
-      searchGeneration += 1;
-  });
-  queueSearchGrouping();
+  function itemDetailsUrl(item) {
+    const id = encodeURIComponent(item.Id);
+    const serverId = encodeURIComponent(item.ServerId ?? getApi()?.serverId?.() ?? '');
+    return `#/details?id=${id}&serverId=${serverId}`;
+  }
 
-  async function scan() {
-    const api = getApi();
-    if (!api) return;
-    const scanGeneration = searchGeneration;
-    const scanHash = window.location.hash;
-    const searchQuery = getSearchQuery();
+  function setItemActionData(element, item) {
+    element.dataset.id = item.Id;
+    element.dataset.serverid = item.ServerId ?? getApi()?.serverId?.() ?? '';
+    element.dataset.type = item.Type;
+    element.dataset.mediatype = item.MediaType ?? '';
+    element.dataset.isfolder = String(Boolean(item.IsFolder));
+    element.dataset.action = 'link';
+    element.href = itemDetailsUrl(item);
+    element.classList.add('itemAction');
+  }
 
-    const cards = document.querySelectorAll('.card[data-id], [data-id].card');
-    if (cards.length === 0) return;
+  function createSearchCard(api, item, lidarrStatus) {
+    const type = item.Type;
+    const isLocalArtist = type === 'MusicArtist' && !(item.Tags ?? []).includes(STUB_TAG);
+    const card = document.createElement('div');
+    card.className = 'card overflowSquareCard card-hoverable mdiscover-search-card';
+    card.dataset.id = item.Id;
+    card.dataset.serverid = item.ServerId ?? api.serverId?.() ?? '';
+    card.dataset.type = type;
+    card.dataset.mediatype = item.MediaType ?? '';
+    card.dataset.isfolder = String(Boolean(item.IsFolder));
+    if (isLocalArtist) card.dataset.mdiscoverLocal = '1';
 
-    const idsToFetch = [];
-    const pending = [];
-    const readyCards = [];
-    let layoutChanged = false;
-    cards.forEach(c => {
-      const id = c.dataset.id;
-      if (!id) return;
-      if (c.dataset.mdiscoverNativeArtist === '1') {
-        c.classList.remove(PENDING_CLASS);
-        return;
-      }
-      if (c.dataset.mdiscoverScannedId !== id || c.dataset.mdiscoverScannedQuery !== searchQuery) {
-        delete c.dataset.mdiscoverScanned;
-        delete c.dataset.mdiscoverDecorated;
-        c.querySelectorAll('.mdiscover-request-action').forEach(action => action.remove());
-        c.querySelectorAll('.mdiscover-lidarr-status').forEach(status => status.remove());
-        c.classList.remove('mdiscover-requestable-card');
-        delete c.dataset.mdiscoverResult;
-        c.dataset.mdiscoverScannedId = id;
-        c.dataset.mdiscoverScannedQuery = searchQuery;
-      }
-      layoutChanged = markPendingDiscoveryCard(c) || layoutChanged;
-      const row = c.closest('.verticalSection');
-      if (isNativeSearchSection(row) && row.hidden
-          && !c.classList.contains(PENDING_CLASS) && c.dataset.mdiscoverResult !== '1')
-        layoutChanged = true;
-      if (c.dataset.mdiscoverScanned === '1' || c.dataset.mdiscoverChecking === '1') return;
-      c.dataset.mdiscoverChecking = '1';
-      idsToFetch.push(id);
-      pending.push(c);
-    });
-    if (layoutChanged) groupSearchResults();
-    if (idsToFetch.length === 0) return;
+    const box = document.createElement('div');
+    box.className = 'cardBox cardBox-bottompadded';
+    const scalable = document.createElement('div');
+    scalable.className = 'cardScalable';
+    const padder = document.createElement('div');
+    padder.className = 'cardPadder cardPadder-overflowSquare';
+    const icon = document.createElement('span');
+    const iconName = type === 'MusicArtist' ? 'person'
+      : type === 'MusicAlbum' ? 'album' : 'audiotrack';
+    icon.className = `cardImageIcon material-icons ${iconName}`;
+    icon.setAttribute('aria-hidden', 'true');
+    padder.appendChild(icon);
 
-    try {
-      const r = await api.getItems(api.getCurrentUserId(), {
-        Ids: idsToFetch.join(','),
-        Fields: 'Tags,ProviderIds',
+    const image = document.createElement('a');
+    image.className = 'cardImageContainer coveredImage cardContent itemAction';
+    image.setAttribute('aria-label', item.Name ?? '');
+    image.setAttribute('role', 'img');
+    setItemActionData(image, item);
+    const imageTag = item.ImageTags?.Primary;
+    if (imageTag) {
+      const imageUrl = api.getImageUrl(item.Id, {
+        type: 'Primary',
+        tag: imageTag,
+        fillWidth: 300,
+        fillHeight: 300,
+        quality: 96,
       });
-      if (scanGeneration !== searchGeneration || scanHash !== window.location.hash) return;
-      const byId = new Map((r?.Items ?? []).map(i => [String(i.Id).toLowerCase(), i]));
-      const discoveryItems = [];
-      const retryCards = new Set();
-      pending.forEach(card => {
-        const item = byId.get(String(card.dataset.id).toLowerCase());
-        if (!item) {
-          retryCards.add(card);
-          return;
-        }
-        if (!(item.Tags ?? []).includes(STUB_TAG)) {
-          card.classList.remove(PENDING_CLASS);
-          delete card.dataset.mdiscoverResult;
-          return;
-        }
-        installStyles();
-        card.classList.add(PENDING_CLASS);
-        discoveryItems.push({
-          card,
-          item: {
-            id: item.Id,
-            type: item.Type,
-            name: item.Name,
-          },
+      image.style.backgroundImage = `url("${imageUrl.replace(/["\\]/g, '\\$&')}")`;
+    }
+    scalable.append(padder, image);
+
+    const overlay = document.createElement('div');
+    overlay.className = 'cardOverlayContainer itemAction';
+    overlay.dataset.action = 'link';
+    if (type === 'Audio') {
+      const play = document.createElement('button');
+      play.type = 'button';
+      play.setAttribute('is', 'paper-icon-button-light');
+      play.className = 'cardOverlayButton cardOverlayButton-hover itemAction paper-icon-button-light cardOverlayFab-primary';
+      play.dataset.action = 'resume';
+      play.title = 'Play';
+      const playIcon = document.createElement('span');
+      playIcon.className = 'material-icons cardOverlayButtonIcon cardOverlayButtonIcon-hover play_arrow';
+      playIcon.setAttribute('aria-hidden', 'true');
+      play.appendChild(playIcon);
+      overlay.appendChild(play);
+    }
+    const more = document.createElement('div');
+    more.className = 'cardOverlayButton-br flex';
+    const menu = document.createElement('button');
+    menu.type = 'button';
+    menu.setAttribute('is', 'paper-icon-button-light');
+    menu.className = 'cardOverlayButton cardOverlayButton-hover itemAction paper-icon-button-light';
+    menu.dataset.action = 'menu';
+    menu.title = 'More';
+    const menuIcon = document.createElement('span');
+    menuIcon.className = 'material-icons cardOverlayButtonIcon cardOverlayButtonIcon-hover more_vert';
+    menuIcon.setAttribute('aria-hidden', 'true');
+    menu.appendChild(menuIcon);
+    more.appendChild(menu);
+    overlay.appendChild(more);
+    scalable.appendChild(overlay);
+    box.appendChild(scalable);
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'cardText cardTextCentered cardText-first';
+    const titleBdi = document.createElement('bdi');
+    const titleLink = document.createElement('a');
+    titleLink.className = 'textActionButton';
+    titleLink.textContent = item.Name ?? '';
+    titleLink.title = item.Name ?? '';
+    setItemActionData(titleLink, item);
+    titleBdi.appendChild(titleLink);
+    titleRow.appendChild(titleBdi);
+    box.appendChild(titleRow);
+
+    const artist = itemArtistNames(item)[0];
+    if (type !== 'MusicArtist' && artist) {
+      const artistRow = document.createElement('div');
+      artistRow.className = 'cardText cardTextCentered cardText-secondary';
+      const artistBdi = document.createElement('bdi');
+      const artistPair = (item.ArtistItems ?? item.AlbumArtists ?? [])[0];
+      if (artistPair?.Id) {
+        const artistLink = document.createElement('a');
+        artistLink.className = 'textActionButton';
+        artistLink.textContent = artist;
+        artistLink.title = artist;
+        setItemActionData(artistLink, {
+          Id: artistPair.Id,
+          ServerId: item.ServerId,
+          Type: 'MusicArtist',
+          IsFolder: true,
         });
-      });
-      const lidarrStatuses = await fetchLidarrStatuses(api, discoveryItems);
-      if (scanGeneration !== searchGeneration || scanHash !== window.location.hash) return;
-      discoveryItems.forEach(({ card, item }) => {
-        card.dataset.mdiscoverResult = '1';
-        card.dataset.mdiscoverType = item.type ?? '';
-        card.dataset.mdiscoverRelevance = String(discoveryRelevanceScore(searchQuery, item));
-        decorate(card, item, lidarrStatuses.get(normalizeItemId(item.id)) ?? null);
-        readyCards.push(card);
-      });
-      pending.forEach(card => {
-        if (retryCards.has(card)) return;
-        card.dataset.mdiscoverScanned = '1';
-      });
-    } catch (e) {
-      // Soft-fail; we'll try again on next poll.
-    } finally {
-      pending.forEach(card => delete card.dataset.mdiscoverChecking);
+        artistBdi.appendChild(artistLink);
+      } else {
+        artistBdi.textContent = artist;
+      }
+      artistRow.appendChild(artistBdi);
+      box.appendChild(artistRow);
     }
-    groupSearchResults();
-    readyCards.forEach(card => card.classList.remove(PENDING_CLASS));
+
+    card.appendChild(box);
+    decorate(card, {
+      id: item.Id,
+      type,
+      name: item.Name,
+    }, lidarrStatus, isLocalArtist);
+    return card;
   }
 
-  setInterval(scan, POLL_INTERVAL_MS);
+  function getCurrentSearchQuery() {
+    const input = document.querySelector('#searchPage #searchTextInput');
+    if (input) return input.value.trim();
+    return new URLSearchParams(window.location.hash.split('?')[1] ?? '').get('query')?.trim() ?? '';
+  }
+
+  function isSearchRoute() {
+    return window.location.hash.split('?')[0] === '#/search';
+  }
+
+  function currentSearchResults() {
+    return document.querySelector('#searchPage .searchResults');
+  }
+
+  function containsDiscoveryImage(card) {
+    return [...card.querySelectorAll('.cardImageContainer')].some(image => {
+      const source = `${image.dataset.src ?? ''} ${image.style.backgroundImage ?? ''}`;
+      return /[?&]tag=deezer-/i.test(source);
+    });
+  }
+
+  function getNativeSearchItemIds(searchResults) {
+    return new Set([...searchResults.querySelectorAll(
+      '.verticalSection:not(.jellyseerr-section):not(.' + SEARCH_SECTION_CLASS + ') .card[data-id]'
+    )].map(card => normalizeItemId(card.dataset.id)));
+  }
+
+  function syncNativeSearchRows() {
+    const searchResults = currentSearchResults();
+    if (!searchResults) return;
+    const nativeItemIds = getNativeSearchItemIds(searchResults);
+    searchResults.querySelectorAll('.verticalSection:not(.jellyseerr-section):not(.' + SEARCH_SECTION_CLASS + ')')
+      .forEach(row => {
+        const cards = [...row.querySelectorAll('.card[data-id]')];
+        cards.forEach(card => {
+          card.classList.toggle('mdiscover-source-card', containsDiscoveryImage(card));
+        });
+        const allDiscovery = cards.length > 0 && cards.every(card => card.classList.contains('mdiscover-source-card'));
+        row.classList.toggle('mdiscover-source-row-hidden', allDiscovery);
+        if (row.dataset.mdiscoverHiddenRow === '1') {
+          delete row.dataset.mdiscoverHiddenRow;
+          row.hidden = false;
+        }
+      });
+
+    const discoverySection = searchResults.querySelector('.' + SEARCH_SECTION_CLASS);
+    searchResults.classList.toggle('mdiscover-ordered-results', Boolean(discoverySection));
+    if (discoverySection) {
+      const localArtistCards = [...discoverySection.querySelectorAll('.mdiscover-search-card[data-mdiscover-local="1"]')];
+      localArtistCards.forEach(card => {
+        card.classList.toggle('mdiscover-local-duplicate', nativeItemIds.has(normalizeItemId(card.dataset.id)));
+      });
+      const cards = [...discoverySection.querySelectorAll('.mdiscover-search-card')];
+      discoverySection.classList.toggle(
+        'mdiscover-empty-discovery',
+        cards.length > 0 && cards.every(card => card.classList.contains('mdiscover-local-duplicate'))
+      );
+    }
+  }
+
+  function queueNativeSearchSync() {
+    if (sourceSyncQueued) return;
+    sourceSyncQueued = true;
+    const schedule = window.requestAnimationFrame ?? (callback => setTimeout(callback, 0));
+    schedule(() => {
+      sourceSyncQueued = false;
+      syncNativeSearchRows();
+    });
+  }
+
+  function clearSearchResults() {
+    document.querySelector('#searchPage .' + SEARCH_SECTION_CLASS)?.remove();
+    renderedCount = 0;
+    renderedQuery = '';
+    queueNativeSearchSync();
+  }
+
+  function cancelSearch() {
+    searchGeneration += 1;
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    scheduledQuery = '';
+    inFlightQuery = '';
+    failedQuery = '';
+    clearSearchResults();
+  }
+
+  function scheduleSearch(force = false) {
+    if (!isSearchRoute()) {
+      if (scheduledQuery || renderedQuery || inFlightQuery) cancelSearch();
+      return;
+    }
+    const query = getCurrentSearchQuery();
+    if (query.length < 2) {
+      if (scheduledQuery || renderedQuery || inFlightQuery) cancelSearch();
+      return;
+    }
+    if (!force && query === scheduledQuery
+      && (searchTimer !== null || inFlightQuery === query || renderedQuery === query || failedQuery === query)) return;
+
+    const section = document.querySelector('#searchPage .' + SEARCH_SECTION_CLASS);
+    if (section && section.dataset.query !== query) section.classList.add('mdiscover-search-pending');
+    clearTimeout(searchTimer);
+    scheduledQuery = query;
+    failedQuery = '';
+    const generation = ++searchGeneration;
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      runSearch(query, generation);
+    }, SEARCH_DEBOUNCE_MS);
+  }
+
+  function getDiscoveryItems(response) {
+    const seen = new Set();
+    return (response?.Items ?? response?.items ?? [])
+      .filter(item => {
+        const type = item.Type ?? item.type;
+        const isStub = (item.Tags ?? item.tags ?? []).includes(STUB_TAG);
+        if (type !== 'MusicArtist' && !(isStub && (type === 'MusicAlbum' || type === 'Audio'))) return false;
+        const id = normalizeItemId(item.Id ?? item.id);
+        if (!id || seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+  }
+
+  async function searchItems(api, query) {
+    const params = new URLSearchParams({
+      searchTerm: query,
+      recursive: 'true',
+      limit: String(SEARCH_RESULT_LIMIT),
+      fields: 'Tags,ProviderIds,MediaSources',
+    });
+    ['MusicArtist', 'MusicAlbum', 'Audio'].forEach(type => params.append('includeItemTypes', type));
+    return api.ajax({
+      type: 'GET',
+      url: api.getUrl('Items?' + params.toString()),
+      dataType: 'json',
+    });
+  }
+
+  function renderSearchError(query) {
+    const section = getSearchSection();
+    const items = section?.querySelector('.itemsContainer');
+    if (!section || !items) return;
+    section.dataset.query = query;
+    section.classList.remove('mdiscover-search-pending');
+    const message = document.createElement('div');
+    message.className = 'mdiscover-search-error';
+    message.textContent = 'Search is temporarily unavailable. Select to retry.';
+    message.tabIndex = 0;
+    message.setAttribute('role', 'button');
+    message.addEventListener('click', () => scheduleSearch(true));
+    message.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') scheduleSearch(true);
+    });
+    items.replaceChildren(message);
+    renderedQuery = query;
+    renderedCount = 0;
+  }
+
+  async function runSearch(query, generation) {
+    const api = getApi();
+    if (!api) {
+      console.warn('[JellyMusicDiscovery] Jellyfin ApiClient is unavailable; search was not run.');
+      failedQuery = query;
+      return;
+    }
+    if (!currentSearchResults()) {
+      scheduledQuery = '';
+      return;
+    }
+    inFlightQuery = query;
+    inFlightGeneration = generation;
+    try {
+      const response = await searchItems(api, query);
+      const searchResultsNow = currentSearchResults();
+      if (!searchResultsNow) {
+        scheduledQuery = '';
+        return;
+      }
+      const nativeItemIds = getNativeSearchItemIds(searchResultsNow);
+      const items = getDiscoveryItems(response)
+        .filter(item => item.Type !== 'MusicArtist'
+          || (item.Tags ?? []).includes(STUB_TAG)
+          || !nativeItemIds.has(normalizeItemId(item.Id)))
+        .sort((first, second) => discoveryRelevanceScore(query, first) - discoveryRelevanceScore(query, second));
+      if (generation !== searchGeneration || !isSearchRoute() || getCurrentSearchQuery() !== query) return;
+      if (items.length === 0) {
+        document.querySelector('#searchPage .' + SEARCH_SECTION_CLASS)?.remove();
+        renderedQuery = query;
+        renderedCount = 0;
+        failedQuery = '';
+        queueNativeSearchSync();
+        return;
+      }
+      const requestableItems = items.filter(item => (item.Tags ?? []).includes(STUB_TAG));
+      const statuses = await fetchLidarrStatuses(api, requestableItems);
+      if (generation !== searchGeneration || !isSearchRoute() || getCurrentSearchQuery() !== query) return;
+
+      const searchResults = currentSearchResults();
+      if (!searchResults) {
+        scheduledQuery = '';
+        return;
+      }
+      const section = searchResults.querySelector('.' + SEARCH_SECTION_CLASS) ?? createSearchSection(searchResults);
+      const container = section?.querySelector('.itemsContainer');
+      if (!section || !container) throw new Error('Search result container is not available.');
+      const fragment = document.createDocumentFragment();
+      items.forEach((item, index) => {
+        const card = createSearchCard(api, item, statuses.get(normalizeItemId(item.Id)) ?? null);
+        card.dataset.index = String(index);
+        fragment.appendChild(card);
+      });
+
+      section.dataset.query = query;
+      container.replaceChildren(fragment);
+      section.classList.remove('mdiscover-search-pending');
+      renderedQuery = query;
+      renderedCount = items.length;
+      failedQuery = '';
+      queueNativeSearchSync();
+    } catch (error) {
+      if (generation !== searchGeneration) return;
+      if (!currentSearchResults()) {
+        scheduledQuery = '';
+        return;
+      }
+      failedQuery = query;
+      console.warn(`[JellyMusicDiscovery] Search failed for "${query}".`, error);
+      renderSearchError(query);
+    } finally {
+      if (inFlightGeneration === generation) {
+        inFlightQuery = '';
+        inFlightGeneration = 0;
+      }
+    }
+  }
+
+  function handleSearchPageMutation() {
+    if (!isSearchRoute()) return;
+    scheduleSearch();
+    queueNativeSearchSync();
+    const query = getCurrentSearchQuery();
+    if (renderedQuery === query && renderedCount > 0
+      && !document.querySelector('#searchPage .' + SEARCH_SECTION_CLASS) && !inFlightQuery) {
+      scheduleSearch(true);
+    }
+  }
+
+  function observeSearchPage() {
+    const page = document.querySelector('#searchPage');
+    if (page === observedSearchPage) return;
+    searchPageObserver?.disconnect();
+    observedSearchPage = page;
+    if (!page) return;
+
+    searchPageObserver = new MutationObserver(handleSearchPageMutation);
+    searchPageObserver.observe(page, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'data-src'],
+    });
+    handleSearchPageMutation();
+  }
+
+  const pageMountObserver = new MutationObserver(observeSearchPage);
+  pageMountObserver.observe(document.body, { childList: true, subtree: true });
+
+  document.addEventListener('input', event => {
+    if (event.target instanceof Element && event.target.matches('#searchPage #searchTextInput')) {
+      scheduleSearch();
+    }
+  });
+  window.addEventListener('hashchange', () => {
+    setTimeout(() => {
+      if (!isSearchRoute()) cancelSearch();
+      else scheduleSearch();
+    }, 0);
+  });
+
+  installStyles();
+  observeSearchPage();
 })();

@@ -892,15 +892,14 @@ public class MusicSearchActionFilter : IAsyncResultFilter
         // don't pollute the response with MusicArtist or Audio items (which
         // some clients render under "Albums" because they're indistinct cards).
         var includeTypes = ExtractIncludeItemTypes(httpCtx);
-        bool wantArtists = includeTypes.Count == 0 || includeTypes.Contains("MusicArtist");
+        bool combinedMusicSearch = includeTypes.Contains("MusicAlbum") && includeTypes.Contains("Audio");
+        bool wantArtists = includeTypes.Count == 0 || includeTypes.Contains("MusicArtist") || combinedMusicSearch;
         bool wantAlbums  = includeTypes.Count == 0 || includeTypes.Contains("MusicAlbum");
         bool wantTracks  = includeTypes.Count == 0 || includeTypes.Contains("Audio") || includeTypes.Contains("AudioBook");
 
-        // The /Artists/AlbumArtists endpoint is artist-only by definition —
-        // forcing artist-only here keeps stub albums/tracks from leaking into
-        // an autocomplete UI that's expecting artist cards.
         var path = httpCtx.Request.Path.Value ?? string.Empty;
-        if (path.StartsWith("/Artists", StringComparison.OrdinalIgnoreCase))
+        var artistOnlySearch = path.StartsWith("/Artists", StringComparison.OrdinalIgnoreCase);
+        if (artistOnlySearch)
         {
             wantArtists = true;
             wantAlbums = false;
@@ -950,7 +949,10 @@ public class MusicSearchActionFilter : IAsyncResultFilter
             }
         }
 
-        if (path.StartsWith("/Artists", StringComparison.OrdinalIgnoreCase)
+        var localAlbumKeys = new HashSet<string>(existingAlbumKeys, StringComparer.OrdinalIgnoreCase);
+        var localTrackKeys = new HashSet<string>(existingTrackKeys, StringComparer.OrdinalIgnoreCase);
+
+        if ((artistOnlySearch || combinedMusicSearch)
             && ExtractSearchTerm(httpCtx) is { Length: > 0 } artistSearchTerm)
         {
             var localArtists = _libraryManager.GetItemList(new InternalItemsQuery
@@ -1160,13 +1162,24 @@ public class MusicSearchActionFilter : IAsyncResultFilter
         foreach (var item in qr.Items)
         {
             if (item.Tags?.Contains(Tags.Stub, StringComparer.OrdinalIgnoreCase) == true)
+            {
+                var artist = item.AlbumArtist
+                    ?? item.AlbumArtists?.FirstOrDefault()?.Name
+                    ?? item.Artists?.FirstOrDefault();
+                var key = AlbumMatchKey(artist, item.Name);
+                if (NormalizeAlbumMatchValue(artist).Length > 0
+                    && NormalizeAlbumMatchValue(item.Name).Length > 0
+                    && ((item.Type == BaseItemKind.MusicAlbum && localAlbumKeys.Contains(key))
+                        || (item.Type == BaseItemKind.Audio && localTrackKeys.Contains(key))))
+                    continue;
                 discoveryItems[item.Id] = item;
+            }
             else
                 nativeItems.Add(item);
         }
         foreach (var item in addItems)
             discoveryItems.TryAdd(item.Id, item);
-        if (discoveryItems.Count == 0) return;
+        if (discoveryItems.Count == 0 && nativeItems.Count == qr.Items.Count) return;
 
         var rankedItems = discoveryItems.Values
             .OrderBy(item => GetDiscoveryRelevanceScore(
@@ -1251,20 +1264,17 @@ public class MusicSearchActionFilter : IAsyncResultFilter
         var typeOrder = type switch
         {
             BaseItemKind.MusicArtist => 0,
-            BaseItemKind.Audio => 1,
-            BaseItemKind.MusicAlbum => 2,
+            BaseItemKind.MusicAlbum => 1,
+            BaseItemKind.Audio => 2,
             _ => 3,
         };
         var titleScore = SearchNameMatchScore(query, name);
-        if (titleScore < 100) return titleScore * 100 + typeOrder;
-
         var artistScore = artistNames
             .Select(artist => SearchNameMatchScore(query, artist))
             .DefaultIfEmpty(100)
             .Min();
-        return artistScore < 100
-            ? 1_000 + artistScore * 100 + typeOrder
-            : 10_000 + typeOrder;
+        var matchScore = titleScore < 100 ? titleScore : artistScore < 100 ? 10 + artistScore : 100;
+        return typeOrder * 100_000 + matchScore * 100;
     }
 
     private static int SearchNameMatchScore(string query, string? candidate)
