@@ -4,6 +4,8 @@
   const STUB_TAG = 'mdiscover-stub';
   const SEARCH_DEBOUNCE_MS = 200;
   const SEARCH_RESULT_LIMIT = 100;
+  const SEARCH_CACHE_MS = 5 * 60 * 1000;
+  const SEARCH_CACHE_LIMIT = 20;
   const BUTTON_CLASS = 'mdiscover-request-button';
   const STYLE_ID = 'mdiscover-request-styles';
   const SEARCH_SECTION_CLASS = 'mdiscover-search-section';
@@ -20,6 +22,8 @@
   let sourceSyncQueued = false;
   let observedSearchPage = null;
   let searchPageObserver = null;
+  const searchCache = new Map();
+  let searchCacheEpoch = 0;
 
   function getApi() {
     return window.ApiClient ?? null;
@@ -213,6 +217,8 @@
       try {
         const api = getApi();
         const body = await api.ajax({ type: 'POST', url: pluginRequestUrl(kind, item.id), dataType: 'json' });
+        searchCache.clear();
+        searchCacheEpoch += 1;
         const statusResponse = await api.ajax({
           type: 'POST',
           url: api.getUrl('mdiscover/lidarr/status'),
@@ -333,6 +339,17 @@
     const title = document.createElement('h2');
     title.className = 'sectionTitle sectionTitle-cards focuscontainer-x padded-left padded-right';
     title.textContent = SEARCH_SECTION_TITLE;
+    const refresh = document.createElement('button');
+    refresh.type = 'button';
+    refresh.className = 'paper-icon-button-light';
+    refresh.title = 'Refresh music discovery results';
+    refresh.setAttribute('aria-label', refresh.title);
+    const refreshIcon = document.createElement('span');
+    refreshIcon.className = 'material-icons refresh';
+    refreshIcon.setAttribute('aria-hidden', 'true');
+    refresh.appendChild(refreshIcon);
+    refresh.addEventListener('click', () => scheduleSearch(true, true));
+    title.appendChild(refresh);
     section.appendChild(title);
 
     const scroller = document.createElement('div');
@@ -588,7 +605,7 @@
     clearSearchResults();
   }
 
-  function scheduleSearch(force = false) {
+  function scheduleSearch(force = false, skipCache = false) {
     if (!isSearchRoute()) {
       if (scheduledQuery || renderedQuery || inFlightQuery) cancelSearch();
       return;
@@ -609,13 +626,13 @@
     const generation = ++searchGeneration;
     searchTimer = setTimeout(() => {
       searchTimer = null;
-      runSearch(query, generation);
+      runSearch(query, generation, skipCache);
     }, SEARCH_DEBOUNCE_MS);
   }
 
   function getDiscoveryItems(response) {
     const seen = new Set();
-    return (response?.Items ?? response?.items ?? [])
+    const items = (response?.Items ?? response?.items ?? [])
       .filter(item => {
         const type = item.Type ?? item.type;
         const isStub = (item.Tags ?? item.tags ?? []).includes(STUB_TAG);
@@ -625,6 +642,12 @@
         seen.add(id);
         return true;
       });
+    const discoveryArtistNames = new Set(items
+      .filter(item => item.Type === 'MusicArtist' && (item.Tags ?? []).includes(STUB_TAG))
+      .map(item => (item.Name ?? '').trim().toLocaleLowerCase()));
+    return items.filter(item => item.Type !== 'MusicArtist'
+      || (item.Tags ?? []).includes(STUB_TAG)
+      || !discoveryArtistNames.has((item.Name ?? '').trim().toLocaleLowerCase()));
   }
 
   async function searchItems(api, query) {
@@ -653,16 +676,16 @@
     message.textContent = 'Search is temporarily unavailable. Select to retry.';
     message.tabIndex = 0;
     message.setAttribute('role', 'button');
-    message.addEventListener('click', () => scheduleSearch(true));
+    message.addEventListener('click', () => scheduleSearch(true, true));
     message.addEventListener('keydown', event => {
-      if (event.key === 'Enter' || event.key === ' ') scheduleSearch(true);
+      if (event.key === 'Enter' || event.key === ' ') scheduleSearch(true, true);
     });
     items.replaceChildren(message);
     renderedQuery = query;
     renderedCount = 0;
   }
 
-  async function runSearch(query, generation) {
+  async function runSearch(query, generation, skipCache = false) {
     const api = getApi();
     if (!api) {
       console.warn('[JellyMusicDiscovery] Jellyfin ApiClient is unavailable; search was not run.');
@@ -676,7 +699,17 @@
     inFlightQuery = query;
     inFlightGeneration = generation;
     try {
-      const response = await searchItems(api, query);
+      const userId = api.getCurrentUserId?.();
+      const serverId = api.serverId?.();
+      const cacheKey = userId && serverId ? JSON.stringify([serverId, userId, query]) : null;
+      const cacheEpoch = searchCacheEpoch;
+      if (skipCache && cacheKey) searchCache.delete(cacheKey);
+      let cached = !skipCache && cacheKey ? searchCache.get(cacheKey) : null;
+      if (cached && Date.now() - cached.at >= SEARCH_CACHE_MS) {
+        searchCache.delete(cacheKey);
+        cached = null;
+      }
+      const response = cached?.response ?? await searchItems(api, query);
       const searchResultsNow = currentSearchResults();
       if (!searchResultsNow) {
         scheduledQuery = '';
@@ -689,6 +722,16 @@
           || !nativeItemIds.has(normalizeItemId(item.Id)))
         .sort((first, second) => discoveryRelevanceScore(query, first) - discoveryRelevanceScore(query, second));
       if (generation !== searchGeneration || !isSearchRoute() || getCurrentSearchQuery() !== query) return;
+      const requestableItems = items.filter(item => (item.Tags ?? []).includes(STUB_TAG));
+      const statuses = cached?.statuses ?? await fetchLidarrStatuses(api, requestableItems);
+      if (generation !== searchGeneration || !isSearchRoute() || getCurrentSearchQuery() !== query) return;
+      if (!cached && cacheKey && cacheEpoch === searchCacheEpoch
+        && api.getCurrentUserId?.() === userId && api.serverId?.() === serverId
+        && statuses.size === requestableItems.length) {
+        searchCache.delete(cacheKey);
+        searchCache.set(cacheKey, { at: Date.now(), response, statuses });
+        while (searchCache.size > SEARCH_CACHE_LIMIT) searchCache.delete(searchCache.keys().next().value);
+      }
       if (items.length === 0) {
         document.querySelector('#searchPage .' + SEARCH_SECTION_CLASS)?.remove();
         renderedQuery = query;
@@ -697,9 +740,6 @@
         queueNativeSearchSync();
         return;
       }
-      const requestableItems = items.filter(item => (item.Tags ?? []).includes(STUB_TAG));
-      const statuses = await fetchLidarrStatuses(api, requestableItems);
-      if (generation !== searchGeneration || !isSearchRoute() || getCurrentSearchQuery() !== query) return;
 
       const searchResults = currentSearchResults();
       if (!searchResults) {

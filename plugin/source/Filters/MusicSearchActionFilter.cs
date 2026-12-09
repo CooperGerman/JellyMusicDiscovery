@@ -906,11 +906,9 @@ public class MusicSearchActionFilter : IAsyncResultFilter
             wantTracks = false;
         }
 
-        // Dedupe vs items already in the response. Critical: if the user has a
-        // real "Blink-182" artist in their library, we don't want to add a
-        // second stub "Blink-182" card. Same for albums/tracks. Also lets the
-        // augmented artist-page (real artist) include only the missing albums.
+        // Only playable local music suppresses a matching discovery result.
         var existingArtistNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var existingArtistStubNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var existingArtistIds = new HashSet<Guid>();
         var existingAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var existingAlbumStubKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -923,6 +921,8 @@ public class MusicSearchActionFilter : IAsyncResultFilter
             {
                 existingArtistNames.Add(item.Name.Trim());
                 existingArtistIds.Add(item.Id);
+                if (item.Tags?.Contains(Tags.Stub, StringComparer.OrdinalIgnoreCase) == true)
+                    existingArtistStubNames.Add(item.Name.Trim());
             }
             else if (item.Type == BaseItemKind.MusicAlbum)
             {
@@ -932,20 +932,16 @@ public class MusicSearchActionFilter : IAsyncResultFilter
                 var key = AlbumMatchKey(artist, item.Name);
                 if (item.Tags?.Contains(Tags.Stub, StringComparer.OrdinalIgnoreCase) == true)
                     existingAlbumStubKeys.Add(key);
-                else
-                {
+                else if (HasPlayableLocalAudio(item.Id))
                     existingAlbumKeys.Add(key);
-                }
             }
             else if (item.Type == BaseItemKind.Audio)
             {
                 var key = AlbumMatchKey(item.AlbumArtist ?? item.Artists?.FirstOrDefault(), item.Name);
                 if (item.Tags?.Contains(Tags.Stub, StringComparer.OrdinalIgnoreCase) == true)
                     existingTrackStubKeys.Add(key);
-                else
-                {
+                else if (HasPlayableLocalAudio(item.Id))
                     existingTrackKeys.Add(key);
-                }
             }
         }
 
@@ -987,7 +983,7 @@ public class MusicSearchActionFilter : IAsyncResultFilter
                     alreadyInLibrary = IsArtistInLibrary(artistName);
                     localArtistMatches[artistKey] = alreadyInLibrary;
                 }
-                if (existingArtistNames.Contains(artistName)) continue;
+                if (existingArtistStubNames.Contains(artistName)) continue;
                 if (alreadyInLibrary) continue;
 
                 var id = Services.DiscoveryManager.StubGuid("dz-artist", a.Id.ToString());
@@ -999,6 +995,7 @@ public class MusicSearchActionFilter : IAsyncResultFilter
                     PrimaryImageUrl = a.PictureXl ?? a.PictureBig,
                 });
                 addItems.Add(BuildArtistDto(id, a.Name));
+                existingArtistStubNames.Add(artistName);
             }
         }
 
@@ -1215,7 +1212,8 @@ public class MusicSearchActionFilter : IAsyncResultFilter
 
             var localArtists = (localAlbum.AlbumArtists ?? Array.Empty<string>())
                 .Concat(localAlbum.Artists ?? Array.Empty<string>());
-            return localArtists.Any(localArtist => NormalizeAlbumMatchValue(localArtist) == artistKey);
+            return localArtists.Any(localArtist => NormalizeAlbumMatchValue(localArtist) == artistKey)
+                && HasPlayableLocalAudio(localAlbum);
         });
     }
 
@@ -1223,7 +1221,7 @@ public class MusicSearchActionFilter : IAsyncResultFilter
     {
         if (string.IsNullOrWhiteSpace(artistName)) return false;
         var localArtist = _libraryManager.GetArtist(artistName.Trim());
-        return localArtist is not null && !localArtist.IsDiscoveryStub();
+        return localArtist is not null && HasPlayableLocalAudio(localArtist);
     }
 
     private bool IsTrackInLibrary(string artistName, string? trackTitle)
@@ -1242,14 +1240,49 @@ public class MusicSearchActionFilter : IAsyncResultFilter
 
         return localTracks.OfType<Audio>().Any(localTrack =>
         {
-            if (localTrack.Tags?.Contains(Tags.Stub, StringComparer.OrdinalIgnoreCase) == true
-                || NormalizeAlbumMatchValue(localTrack.Name) != titleKey)
+            if (NormalizeAlbumMatchValue(localTrack.Name) != titleKey
+                || !HasPlayableLocalAudio(localTrack))
                 return false;
 
             var localArtists = (localTrack.Artists ?? Array.Empty<string>())
                 .Concat(localTrack.AlbumArtists ?? Array.Empty<string>());
             return localArtists.Any(localArtist => NormalizeAlbumMatchValue(localArtist) == artistKey);
         });
+    }
+
+    private bool HasPlayableLocalAudio(Guid id)
+    {
+        var item = _libraryManager.GetItemById(id);
+        if (item is not null) return HasPlayableLocalAudio(item);
+        _log.LogWarning("[mdiscover-search] Could not resolve library item {Id} to check for playable music", id);
+        return false;
+    }
+
+    private bool HasPlayableLocalAudio(BaseItem item)
+    {
+        if (item.IsDiscoveryStub()) return false;
+        if (item is Audio audio)
+            return !audio.IsVirtualItem && audio.IsFileProtocol
+                && !string.IsNullOrWhiteSpace(audio.Path) && System.IO.File.Exists(audio.Path);
+        if (item is not MusicArtist && item is not MusicAlbum) return false;
+
+        var query = new InternalItemsQuery
+        {
+            IncludeItemTypes = new[] { BaseItemKind.Audio },
+            Recursive = true,
+            IsVirtualItem = false,
+            ExcludeTags = new[] { Tags.Stub },
+            Limit = 100,
+            ArtistIds = item is MusicArtist ? new[] { item.Id } : Array.Empty<Guid>(),
+            AlbumIds = item is MusicAlbum ? new[] { item.Id } : Array.Empty<Guid>(),
+        };
+        for (var start = 0; ; start += 100)
+        {
+            query.StartIndex = start;
+            var tracks = _libraryManager.GetItemList(query);
+            if (tracks.OfType<Audio>().Any(HasPlayableLocalAudio)) return true;
+            if (tracks.Count < 100) return false;
+        }
     }
 
     private static string AlbumMatchKey(string? artist, string? title)
@@ -1332,9 +1365,11 @@ public class MusicSearchActionFilter : IAsyncResultFilter
         var localTrackMatches = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         foreach (var hint in sh.SearchHints ?? Array.Empty<SearchHint>())
         {
-            if (hint.Type == BaseItemKind.MusicArtist && !string.IsNullOrWhiteSpace(hint.Name))
+            if (hint.Type == BaseItemKind.MusicArtist && !string.IsNullOrWhiteSpace(hint.Name)
+                && IsDiscoverySearchHint(hint))
                 existingArtistNames.Add(hint.Name.Trim());
-            else if (hint.Type == BaseItemKind.Audio && !string.IsNullOrWhiteSpace(hint.AlbumArtist))
+            else if (hint.Type == BaseItemKind.Audio && !string.IsNullOrWhiteSpace(hint.AlbumArtist)
+                && (IsDiscoverySearchHint(hint) || HasPlayableLocalAudio(hint.Id)))
                 seenTrackKeys.Add(AlbumMatchKey(hint.AlbumArtist, hint.Name));
         }
         foreach (var a in artists.Where(IsQualityArtist))
@@ -1353,6 +1388,7 @@ public class MusicSearchActionFilter : IAsyncResultFilter
             var id = Services.DiscoveryManager.StubGuid("dz-artist", a.Id.ToString());
             _cache.Put(id, new DiscoveryItemCache.Entry { Kind = "artist", Artist = a.Name, DeezerArtistId = a.Id, PrimaryImageUrl = a.PictureXl ?? a.PictureBig });
             hits.Add(new SearchHint { Id = id, Name = a.Name ?? "", Type = BaseItemKind.MusicArtist, MediaType = MediaType.Unknown });
+            existingArtistNames.Add(artistName);
         }
         foreach (var al in albums.Where(IsQualityAlbum))
         {

@@ -42,6 +42,11 @@ they're not in your library yet.
 - **Needs:** nothing extra. Built into the plugin itself, queries
   public/no-auth APIs at search time.
 
+  Local artists and albums without playable local tracks can also appear in
+  discovery, alongside their unchanged library cards. Search results are cached
+  in the browser for five minutes; use the discovery row's refresh button to
+  check for library or Lidarr changes sooner.
+
 
 ### 2. Play any music — even music you don't currently have in your library
 Hit Play on a discovery result and it plays instantly, with no

@@ -8,10 +8,18 @@
     "overview": "Adds a discovery layer to Jellyfin's music library, with optional Lidarr requests and streaming companions.",
     "versions": [
       {
+        "version": "0.1.39.0",
+        "changelog": "- Show requestable discovery matches for library artists, albums and songs without playable local music.\n- Cache search results for five minutes and add a refresh button.",
+        "targetAbi": "12.1.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/CooperGerman/JellyMusicDiscovery/develop/plugin/JellyMusicDiscovery.zip",
+        "checksum": "335b54bff92cb22d30a07fe82b3fb677",
+        "timestamp": "2026-12-09T21:38:22Z"
+      },
+      {
         "version": "0.1.38.0",
         "changelog": "- Render discovery results in one plugin-owned, debounced row to avoid moving Jellyfin-owned cards and search flicker.\n- Order results by best artist matches, then albums, then songs; use Enhanced-style type and Lidarr status badges.\n- Keep local library results in Jellyfin's native rows and suppress matching discovery duplicates.",
         "targetAbi": "12.1.0.0",
-        "sourceUrl": "https://raw.githubusercontent.com/CooperGerman/JellyMusicDiscovery/develop/plugin/JellyMusicDiscovery.zip",
+        "sourceUrl": "https://raw.githubusercontent.com/CooperGerman/JellyMusicDiscovery/main/plugin/JellyMusicDiscovery.zip",
         "checksum": "a25ef962d46133c244215fdfef84ada7",
         "timestamp": "2026-12-09T19:43:48Z"
       },
