@@ -43,6 +43,15 @@ public class DiscoveryController : ControllerBase
         _log = log;
     }
 
+    [HttpGet("search-source")]
+    public IActionResult SearchSource()
+    {
+        var source = Plugin.Instance?.Configuration.DiscoverySearchProvider;
+        if (source != "lidarr" && source != "deezer")
+            return StatusCode(503, new { Message = "Invalid music discovery search source." });
+        return Ok(new { source });
+    }
+
     /// <summary>
     /// POST /mdiscover/request/album/{itemId}
     /// Requests an album stub via Lidarr. Routes by available provider IDs:
@@ -63,8 +72,14 @@ public class DiscoveryController : ControllerBase
                 if (string.IsNullOrWhiteSpace(entry.Artist) || string.IsNullOrWhiteSpace(entry.AlbumName))
                     return BadRequest(new { Message = "This result has no album metadata to request." });
 
-                var result = await _lidarr.AddAlbumByTextAsync(entry.Artist, entry.AlbumName, ct).ConfigureAwait(false);
-                if (result.Success) _lidarr.InvalidateAlbumStatus(entry.Artist, entry.AlbumName);
+                var result = entry.LidarrForeignId is { Length: > 0 } lidarrId
+                    ? await _lidarr.AddAlbumFromLidarrSearchAsync(lidarrId, ct).ConfigureAwait(false)
+                    : await _lidarr.AddAlbumByTextAsync(entry.Artist, entry.AlbumName, ct).ConfigureAwait(false);
+                if (result.Success)
+                {
+                    _lidarr.InvalidateAlbumStatus(entry.Artist, entry.AlbumName);
+                    _lidarr.InvalidateSearchHitStatuses();
+                }
                 return result.Success ? Ok(new { result.Message }) : StatusCode(502, new { result.Message });
             }
         }
@@ -86,7 +101,11 @@ public class DiscoveryController : ControllerBase
                 res = await _lidarr.AddAlbumByTextAsync(artistName, albumName, ct).ConfigureAwait(false);
             }
 
-            if (res.Success) _lidarr.InvalidateAlbumStatus(artistName, albumName);
+            if (res.Success)
+            {
+                _lidarr.InvalidateAlbumStatus(artistName, albumName);
+                _lidarr.InvalidateSearchHitStatuses();
+            }
             return res.Success ? Ok(new { res.Message }) : StatusCode(502, new { res.Message });
         }
 
@@ -101,8 +120,12 @@ public class DiscoveryController : ControllerBase
         if (!_cache.TryGet(id, out var entry) || entry is not { Kind: "artist" } || string.IsNullOrWhiteSpace(entry.Artist))
             return NotFound("Unknown discovery artist.");
 
-        var result = await _lidarr.AddArtistByNameAsync(entry.Artist, ct).ConfigureAwait(false);
-        if (result.Success) _lidarr.InvalidateArtistStatus(entry.Artist);
+        var result = await _lidarr.AddArtistByNameAsync(entry.Artist, ct, entry.LidarrForeignId).ConfigureAwait(false);
+        if (result.Success)
+        {
+            _lidarr.InvalidateArtistStatus(entry.Artist);
+            _lidarr.InvalidateSearchHitStatuses();
+        }
         return result.Success ? Ok(new { result.Message }) : StatusCode(502, new { result.Message });
     }
 
@@ -119,6 +142,10 @@ public class DiscoveryController : ControllerBase
             if (!_cache.TryGet(id, out var entry) || entry is null)
             {
                 status = LidarrItemStatus.NoMatch;
+            }
+            else if ((entry.Kind == "artist" || entry.Kind == "album") && entry.LidarrForeignId is { Length: > 0 } lidarrId)
+            {
+                status = await _lidarr.GetSearchHitStatusAsync(entry.Kind, lidarrId, ct).ConfigureAwait(false);
             }
             else if (entry.Kind == "artist" && !string.IsNullOrWhiteSpace(entry.Artist))
             {

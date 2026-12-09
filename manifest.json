@@ -8,6 +8,14 @@
     "overview": "Adds a discovery layer to Jellyfin's music library, with optional Lidarr requests and streaming companions.",
     "versions": [
       {
+        "version": "0.1.41.0",
+        "changelog": "- Choose between Lidarr catalog search and Deezer/iTunes; Lidarr is now the default, including for existing installations.\n- Search and request Lidarr artists and albums by their exact IDs, including when there are no local search results.",
+        "targetAbi": "12.1.0.0",
+        "sourceUrl": "https://raw.githubusercontent.com/CooperGerman/JellyMusicDiscovery/main/plugin/JellyMusicDiscovery.zip",
+        "checksum": "11aa0cb17d059565a85aa5992d43a446",
+        "timestamp": "2026-12-09T22:37:42Z"
+      },
+      {
         "version": "0.1.40.0",
         "changelog": "- Show discovery results before Lidarr status checks finish, with progressive status updates.\n- Show search progress in the discovery row and keep discovery cards requestable without navigating to synthetic media pages.",
         "targetAbi": "12.1.0.0",

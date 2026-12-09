@@ -36,6 +36,7 @@ public class DiscoveryItemCache
         public long? DeezerAlbumId { get; init; }
         public long? DeezerTrackId { get; init; }
         public string? PrimaryImageUrl { get; init; }
+        public string? LidarrForeignId { get; init; }
         public int? DurationSeconds { get; init; }
         public DateTime AddedUtc { get; init; } = DateTime.UtcNow;
 
