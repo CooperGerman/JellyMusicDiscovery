@@ -60,6 +60,8 @@
       .mdiscover-lidarr-status[data-state="unmonitored"] { background: rgba(120, 78, 16, 0.94); }
       .mdiscover-lidarr-status[data-state="no-match"],
       .mdiscover-lidarr-status[data-state="unconfigured"] { background: rgba(150, 35, 40, 0.94); }
+      .mdiscover-lidarr-card .mdiscover-lidarr-status[data-state="matched"],
+      .mdiscover-lidarr-card .mdiscover-lidarr-status[data-state="unmonitored"] { display: none; }
       .mdiscover-lidarr-status-icon { width: 1em; height: 1em; }
       .mdiscover-search-card .cardScalable { container-type: inline-size; }
       .mdiscover-media-badge {
@@ -76,7 +78,7 @@
       .mdiscover-media-badge[data-type="Audio"] { background: #d92cb8; }
       .mdiscover-source-card, .mdiscover-source-row-hidden,
       .mdiscover-local-duplicate, .mdiscover-empty-discovery,
-      .mdiscover-search-pending { display: none !important; }
+      .mdiscover-search-pending, .mdiscover-native-empty-hidden { display: none !important; }
       .searchResults.mdiscover-ordered-results { display: flex; flex-direction: column; }
       .searchResults.mdiscover-ordered-results > .mdiscover-search-section { order: 1; }
       .searchResults.mdiscover-ordered-results > .jellyseerr-section { order: 2; }
@@ -406,7 +408,7 @@
   }
 
   function getSearchSection() {
-    const searchResults = document.querySelector('#searchPage .searchResults');
+    const searchResults = currentSearchResults();
     if (!searchResults) return null;
     return searchResults.querySelector('.' + SEARCH_SECTION_CLASS) ?? createSearchSection(searchResults);
   }
@@ -434,6 +436,7 @@
     const isLocalArtist = type === 'MusicArtist' && !isStub;
     const card = document.createElement('div');
     card.className = 'card overflowSquareCard card-hoverable mdiscover-search-card';
+    if ((item.Tags ?? []).includes('mdiscover-lidarr')) card.classList.add('mdiscover-lidarr-card');
     card.dataset.id = item.Id;
     card.dataset.serverid = item.ServerId ?? api.serverId?.() ?? '';
     card.dataset.type = type;
@@ -554,7 +557,21 @@
   }
 
   function currentSearchResults() {
-    return document.querySelector('#searchPage .searchResults');
+    const page = document.querySelector('#searchPage');
+    if (!page) return null;
+    const nativeResults = page.querySelector('.searchResults:not(.mdiscover-fallback-results)');
+    const fallback = page.querySelector('.mdiscover-fallback-results');
+    if (nativeResults) {
+      fallback?.remove();
+      page.querySelector('.noItemsMessage')?.classList.remove('mdiscover-native-empty-hidden');
+      return nativeResults;
+    }
+    if (fallback) return fallback;
+    if (!isSearchRoute() || getCurrentSearchQuery().length < 2 || !page.querySelector('.noItemsMessage')) return null;
+    const results = document.createElement('div');
+    results.className = 'searchResults padded-top padded-bottom-page mdiscover-fallback-results';
+    page.appendChild(results);
+    return results;
   }
 
   function containsDiscoveryImage(card) {
@@ -589,6 +606,10 @@
       });
 
     const discoverySection = searchResults.querySelector('.' + SEARCH_SECTION_CLASS);
+    if (searchResults.classList.contains('mdiscover-fallback-results')) {
+      document.querySelector('#searchPage .noItemsMessage')?.classList.toggle(
+        'mdiscover-native-empty-hidden', Boolean(discoverySection?.querySelector('.mdiscover-search-card')));
+    }
     searchResults.classList.toggle('mdiscover-ordered-results', Boolean(discoverySection));
     if (discoverySection) {
       const localArtistCards = [...discoverySection.querySelectorAll('.mdiscover-search-card[data-mdiscover-local="1"]')];
@@ -706,12 +727,14 @@
       || !discoveryArtistNames.has((item.Name ?? '').trim().toLocaleLowerCase()));
   }
 
-  async function searchItems(api, query) {
+  async function searchItems(api, query, source) {
     const params = new URLSearchParams({
       searchTerm: query,
       recursive: 'true',
       limit: String(SEARCH_RESULT_LIMIT),
       fields: 'Tags,ProviderIds,MediaSources',
+      mdiscoverSearch: 'true',
+      mdiscoverSource: source,
     });
     ['MusicArtist', 'MusicAlbum', 'Audio'].forEach(type => params.append('includeItemTypes', type));
     return api.ajax({
@@ -729,7 +752,7 @@
     section.classList.remove('mdiscover-search-pending');
     const message = document.createElement('div');
     message.className = 'mdiscover-search-error';
-    message.textContent = 'Search is temporarily unavailable. Select to retry.';
+    message.textContent = 'Search is temporarily unavailable. Check your discovery source settings and connection. Select to retry.';
     message.tabIndex = 0;
     message.setAttribute('role', 'button');
     message.addEventListener('click', () => scheduleSearch(true, true));
@@ -760,7 +783,11 @@
     try {
       const userId = api.getCurrentUserId?.();
       const serverId = api.serverId?.();
-      const cacheKey = userId && serverId ? JSON.stringify([serverId, userId, query]) : null;
+      const sourceResponse = await api.ajax({ type: 'GET', url: api.getUrl('mdiscover/search-source'), dataType: 'json' });
+      if (generation !== searchGeneration || !isSearchRoute() || getCurrentSearchQuery() !== query) return;
+      const source = sourceResponse?.source ?? sourceResponse?.Source;
+      if (source !== 'lidarr' && source !== 'deezer') throw new Error('Invalid music discovery search source.');
+      const cacheKey = userId && serverId ? JSON.stringify([serverId, userId, source, query]) : null;
       const cacheEpoch = searchCacheEpoch;
       if (skipCache && cacheKey) searchCache.delete(cacheKey);
       let cached = !skipCache && cacheKey ? searchCache.get(cacheKey) : null;
@@ -772,7 +799,7 @@
         searchLoadingGeneration = generation;
         showSearchLoading();
       }
-      const response = cached?.response ?? await searchItems(api, query);
+      const response = cached?.response ?? await searchItems(api, query, source);
       const searchResultsNow = currentSearchResults();
       if (!searchResultsNow) {
         scheduledQuery = '';

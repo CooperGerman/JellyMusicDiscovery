@@ -13,6 +13,8 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>"deezer" (default, no auth, fast), "musicbrainz", or "both".</summary>
     public string SearchSource { get; set; } = "deezer";
 
+    public string DiscoverySearchProvider { get; set; } = "lidarr";
+
     public int SearchLimit { get; set; } = 8;
 
     /// <summary>

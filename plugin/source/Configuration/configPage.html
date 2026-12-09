@@ -10,7 +10,7 @@
       <form id="MusicDiscoveryConfigForm">
 
         <h2>Music Discovery</h2>
-        <p>Inject MusicBrainz search results into Jellyfin's music library. Album requests route to Lidarr; track requests stream on demand from slskd.</p>
+        <p>Discover music alongside your Jellyfin library and request artists or albums through Lidarr.</p>
 
         <div class="checkboxContainer">
           <label>
@@ -40,13 +40,12 @@
 
         <h3>Search source</h3>
         <div class="inputContainer">
-          <label class="inputLabel" for="SearchSource">Source</label>
-          <select is="emby-select" id="SearchSource">
-            <option value="deezer">Deezer (fast, no key, recommended)</option>
-            <option value="musicbrainz">MusicBrainz (canonical, 1 req/sec)</option>
-            <option value="both">Both (Deezer first, then MB)</option>
+          <label class="inputLabel" for="DiscoverySearchProvider">Source</label>
+          <select is="emby-select" id="DiscoverySearchProvider">
+            <option value="lidarr">Lidarr catalog</option>
+            <option value="deezer">Deezer and iTunes</option>
           </select>
-          <div class="fieldDescription">Deezer has no auth, no User-Agent, and feels instant. MusicBrainz is rate-limited but has better coverage of niche/obscure releases.</div>
+          <div class="fieldDescription">Lidarr searches artists and albums, including items not yet in Lidarr; it does not search songs. Configure Lidarr below. Deezer search also includes iTunes songs when enabled.</div>
         </div>
         <div class="inputContainer">
           <label class="inputLabel" for="SearchLimit">Maximum discovery matches per source</label>
@@ -57,7 +56,7 @@
         <div class="inputContainer">
           <label class="inputLabel" for="MusicBrainzUserAgent">User-Agent</label>
           <input is="emby-input" type="text" id="MusicBrainzUserAgent" />
-          <div class="fieldDescription">MB requires a descriptive UA with contact info, e.g. "JellyMusicDiscovery/0.1 ( your.email@example.com )". Only used if you pick MusicBrainz or Both above, or for canonical-id lookups when requesting albums by MBID.</div>
+          <div class="fieldDescription">MusicBrainz requires a descriptive UA with contact info, e.g. "JellyMusicDiscovery/0.1 ( your.email@example.com )". Used for canonical-id lookups and other discovery features.</div>
         </div>
         <div class="inputContainer">
           <label class="inputLabel" for="MusicBrainzCacheTtlSeconds">Cache TTL (seconds)</label>
@@ -141,7 +140,7 @@
 
   const fields = [
     'EnableSearchInjection','EnableDiscoveryPlaylists','MusicLibraryRoot','DiscoveryDownloadSubdir',
-    'SearchSource','SearchLimit',
+    'DiscoverySearchProvider','SearchLimit',
     'MusicBrainzUserAgent','MusicBrainzCacheTtlSeconds',
     'LidarrBaseUrl','LidarrApiKey','LidarrAddMonitored','LidarrSearchOnAdd',
     'YtMusicStreamServerUrl',

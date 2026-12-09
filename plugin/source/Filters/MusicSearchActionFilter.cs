@@ -38,6 +38,7 @@ public class MusicSearchActionFilter : IAsyncResultFilter
 
     private readonly DeezerClient _deezer;
     private readonly ItunesClient _itunes;
+    private readonly LidarrClient _lidarr;
     private readonly DiscoveryItemCache _cache;
     private readonly LibraryRegistrar _registrar;
     private readonly RecentlyPlayedTracker _recents;
@@ -50,6 +51,7 @@ public class MusicSearchActionFilter : IAsyncResultFilter
     public MusicSearchActionFilter(
         DeezerClient deezer,
         ItunesClient itunes,
+        LidarrClient lidarr,
         DiscoveryItemCache cache,
         LibraryRegistrar registrar,
         RecentlyPlayedTracker recents,
@@ -61,6 +63,7 @@ public class MusicSearchActionFilter : IAsyncResultFilter
     {
         _deezer = deezer;
         _itunes = itunes;
+        _lidarr = lidarr;
         _cache = cache;
         _registrar = registrar;
         _recents = recents;
@@ -110,7 +113,10 @@ public class MusicSearchActionFilter : IAsyncResultFilter
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.HttpContext.RequestAborted);
                 var mediaTypes = ExtractStringSet(ctx.HttpContext, "mediaTypes", "MediaTypes");
                 bool isVideoOnlySearch = mediaTypes.Contains("Video") && !mediaTypes.Contains("Audio");
-                cts.CancelAfter(isVideoOnlySearch ? TimeSpan.FromSeconds(8) : TimeSpan.FromSeconds(3));
+                var lidarrSearch = Plugin.Instance?.Configuration.DiscoverySearchProvider == "lidarr"
+                    && ctx.HttpContext.Request.Query.ContainsKey("mdiscoverSearch");
+                cts.CancelAfter(isVideoOnlySearch ? TimeSpan.FromSeconds(8)
+                    : lidarrSearch ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(3));
                 await TryAugmentAsync(ctx, term!, cts.Token).ConfigureAwait(false);
                 _log.LogInformation("[mdiscover-search] cache size after augment: {Size}", _cache.Count);
             }
@@ -131,8 +137,13 @@ public class MusicSearchActionFilter : IAsyncResultFilter
                 TryAugmentPlaylists(ctx);
             }
         }
-        catch (OperationCanceledException) { /* fall through */ }
-        catch (Exception ex) { _log.LogWarning(ex, "Search response augmentation failed."); }
+        catch (OperationCanceledException) when (ctx.HttpContext.RequestAborted.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Search response augmentation failed.");
+            if (ctx.HttpContext.Request.Query.ContainsKey("mdiscoverSearch"))
+                ctx.Result = new ObjectResult(new { Message = "Music discovery search failed. Check the configured search source and its connection." }) { StatusCode = StatusCodes.Status503ServiceUnavailable };
+        }
 
         await next().ConfigureAwait(false);
     }
@@ -145,6 +156,10 @@ public class MusicSearchActionFilter : IAsyncResultFilter
         term = null;
         var cfg = Plugin.Instance?.Configuration;
         if (cfg is null || !cfg.EnableSearchInjection) return false;
+        var mediaTypes = ExtractStringSet(ctx.HttpContext, "mediaTypes", "MediaTypes");
+        var isVideoOnly = mediaTypes.Contains("Video") && !mediaTypes.Contains("Audio");
+        if (cfg.DiscoverySearchProvider == "lidarr" && !isVideoOnly
+            && !ctx.HttpContext.Request.Query.ContainsKey("mdiscoverSearch")) return false;
 
         var controller = ctx.RouteData.Values.TryGetValue("controller", out var c) ? c?.ToString() : null;
         // Accept three controllers:
@@ -746,6 +761,9 @@ public class MusicSearchActionFilter : IAsyncResultFilter
         var cfg = Plugin.Instance!.Configuration;
         var limit = cfg.SearchLimit;
         var http = ctx.HttpContext;
+        if (http.Request.Query.TryGetValue("mdiscoverSource", out var requestedSource)
+            && !string.Equals(requestedSource.ToString(), cfg.DiscoverySearchProvider, StringComparison.Ordinal))
+            throw new InvalidOperationException("The music discovery search source changed. Retry the search.");
 
         // Inspect mediaTypes / IncludeItemTypes to decide what kinds we're
         // allowed to inject. Jellyfin's web search splits results into tabs:
@@ -767,6 +785,16 @@ public class MusicSearchActionFilter : IAsyncResultFilter
             }
             return;
         }
+
+        if (cfg.DiscoverySearchProvider == "lidarr")
+        {
+            var (lidarrArtists, lidarrAlbums) = await _lidarr.SearchCatalogAsync(term, limit, ct).ConfigureAwait(false);
+            if (or.Value is QueryResult<BaseItemDto> qr)
+                AugmentLidarrItems(qr, lidarrArtists, lidarrAlbums, term, http);
+            return;
+        }
+        if (cfg.DiscoverySearchProvider != "deezer")
+            throw new InvalidOperationException($"Unknown music discovery search source: {cfg.DiscoverySearchProvider}");
 
         // Fan out Deezer (artists/albums/tracks) and Apple iTunes (songs only)
         // in parallel. iTunes is treated as track-only — its API doesn't
@@ -794,6 +822,57 @@ public class MusicSearchActionFilter : IAsyncResultFilter
                 or.Value = await AugmentSearchHintsAsync(sh, artists, albums, tracks, itunesSongs, term, ct).ConfigureAwait(false);
                 break;
         }
+    }
+
+    private void AugmentLidarrItems(QueryResult<BaseItemDto> qr, List<LidarrClient.SearchHit> artists,
+        List<LidarrClient.SearchHit> albums, string term, HttpContext http)
+    {
+        var types = ExtractIncludeItemTypes(http);
+        var native = qr.Items.Where(item => item.Tags?.Contains(Tags.Stub, StringComparer.OrdinalIgnoreCase) != true).ToArray();
+        var hits = new List<BaseItemDto>();
+        if (types.Count == 0 || types.Contains("MusicArtist"))
+        {
+            foreach (var artist in artists)
+            {
+                if (IsArtistInLibrary(artist.Name)) continue;
+                var id = DiscoveryManager.StubGuid("lidarr-artist", artist.ForeignId.ToLowerInvariant());
+                _cache.Put(id, new DiscoveryItemCache.Entry
+                {
+                    Kind = "artist", Artist = artist.Name, LidarrForeignId = artist.ForeignId, PrimaryImageUrl = artist.ImageUrl,
+                });
+                var dto = BuildArtistDto(id, artist.Name);
+                dto.Tags = new[] { Tags.Stub, "mdiscover-lidarr" };
+                if (artist.ImageUrl is null) dto.ImageTags = null;
+                hits.Add(dto);
+            }
+        }
+        if (types.Count == 0 || types.Contains("MusicAlbum"))
+        {
+            foreach (var album in albums)
+            {
+                if (IsAlbumInLibrary(album.Artist!, album.Name)) continue;
+                var id = DiscoveryManager.StubGuid("lidarr-album", album.ForeignId.ToLowerInvariant());
+                _cache.Put(id, new DiscoveryItemCache.Entry
+                {
+                    Kind = "album", Artist = album.Artist, AlbumName = album.Name,
+                    LidarrForeignId = album.ForeignId, PrimaryImageUrl = album.ImageUrl,
+                });
+                hits.Add(new BaseItemDto
+                {
+                    Id = id, ServerId = Plugin.ServerSystemId, Name = album.Name,
+                    Type = BaseItemKind.MusicAlbum, MediaType = MediaType.Unknown, IsFolder = true,
+                    Tags = new[] { Tags.Stub, "mdiscover-lidarr" },
+                    ImageTags = album.ImageUrl is null ? null : StubImageTag(id),
+                    ImageBlurHashes = EmptyBlurHashes(), PrimaryImageAspectRatio = 1.0,
+                    Artists = new[] { album.Artist! }, AlbumArtist = album.Artist,
+                    ProviderIds = new Dictionary<string, string> { { ProviderIds.MusicBrainzReleaseGroup, album.ForeignId } },
+                });
+            }
+        }
+        var combined = native.Concat(hits.DistinctBy(item => item.Id)
+            .OrderBy(item => GetDiscoveryRelevanceScore(term, item.Name, item.Type, GetItemArtistNames(item)))).ToArray();
+        qr.Items = combined;
+        qr.TotalRecordCount = combined.Length;
     }
 
     /// <summary>

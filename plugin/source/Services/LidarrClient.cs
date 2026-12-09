@@ -20,12 +20,104 @@ public class LidarrClient
     private readonly IHttpClientFactory _httpFactory;
     private readonly ILogger<LidarrClient> _log;
     private readonly ConcurrentDictionary<string, CachedStatus> _statusCache = new(StringComparer.Ordinal);
+    private readonly object _statusCacheLock = new();
+    private long _searchStatusEpoch;
     private static readonly TimeSpan StatusCacheLifetime = TimeSpan.FromMinutes(1);
 
     public LidarrClient(IHttpClientFactory httpFactory, ILogger<LidarrClient> log)
     {
         _httpFactory = httpFactory;
         _log = log;
+    }
+
+    public sealed record SearchHit(string ForeignId, string Name, string? Artist, string? ImageUrl);
+
+    public async Task<(List<SearchHit> Artists, List<SearchHit> Albums)> SearchCatalogAsync(
+        string term, int limit, CancellationToken ct)
+    {
+        var cfg = Plugin.Instance?.Configuration;
+        if (cfg is null || string.IsNullOrWhiteSpace(cfg.LidarrBaseUrl) || string.IsNullOrWhiteSpace(cfg.LidarrApiKey))
+            throw new InvalidOperationException("Lidarr is not configured.");
+
+        long statusEpoch;
+        lock (_statusCacheLock) statusEpoch = _searchStatusEpoch;
+        using var http = MakeClient();
+        var encoded = Uri.EscapeDataString(term);
+        var artistsTask = http.GetFromJsonAsync<List<JsonElement>>($"api/v1/artist/lookup?term={encoded}", JsonOpts, ct);
+        var albumsTask = http.GetFromJsonAsync<List<JsonElement>>($"api/v1/album/lookup?term={encoded}", JsonOpts, ct);
+        await Task.WhenAll(artistsTask, albumsTask).ConfigureAwait(false);
+        if (artistsTask.Result is null || albumsTask.Result is null)
+            throw new InvalidOperationException("Lidarr returned an empty lookup response.");
+
+        List<SearchHit> Parse(List<JsonElement> items, bool artist)
+        {
+            var results = new List<SearchHit>();
+            foreach (var item in items)
+            {
+                var foreignId = GetString(item, artist ? "foreignArtistId" : "foreignAlbumId");
+                var name = GetString(item, artist ? "artistName" : "title");
+                var artistName = artist ? null
+                    : item.TryGetProperty("artist", out var artistObject) && artistObject.ValueKind == JsonValueKind.Object
+                        ? GetString(artistObject, "artistName") : null;
+                if (!Guid.TryParse(foreignId, out _) || string.IsNullOrWhiteSpace(name)
+                    || (!artist && string.IsNullOrWhiteSpace(artistName))) continue;
+                var image = item.TryGetProperty("images", out var images) && images.ValueKind == JsonValueKind.Array
+                    ? images.EnumerateArray().Where(i => GetString(i, "coverType") == (artist ? "poster" : "cover"))
+                        .Select(i => GetString(i, "remoteUrl")).FirstOrDefault(url => Uri.TryCreate(url, UriKind.Absolute, out var uri)
+                            && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp))
+                    : null;
+                var localId = GetPositiveId(item);
+                var monitored = localId.HasValue && item.TryGetProperty("monitored", out var m) && m.ValueKind == JsonValueKind.True;
+                var key = LidarrSearchStatusKey(artist ? "artist" : "album", foreignId!);
+                CacheStatus(key, new LidarrItemStatus(true, true, true, localId.HasValue, monitored),
+                    StatusCacheLifetime, statusEpoch);
+                results.Add(new SearchHit(foreignId!, name, artistName, image));
+                if (results.Count >= limit) break;
+            }
+            return results;
+        }
+
+        return (Parse(artistsTask.Result, true), Parse(albumsTask.Result, false));
+    }
+
+    private static string? GetString(JsonElement item, string property) =>
+        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(property, out var value)
+            && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    private static string LidarrSearchStatusKey(string kind, string id) => $"lidarr:{kind}:{id.ToLowerInvariant()}";
+
+    public Task<LidarrItemStatus> GetSearchHitStatusAsync(string kind, string foreignId, CancellationToken ct) =>
+        GetCachedStatusAsync(LidarrSearchStatusKey(kind, foreignId), async http =>
+        {
+            var lookup = await http.GetFromJsonAsync<List<JsonElement>>(
+                $"api/v1/{kind}/lookup?term={Uri.EscapeDataString("lidarr:" + foreignId)}", JsonOpts, ct).ConfigureAwait(false);
+            var idProperty = kind == "artist" ? "foreignArtistId" : "foreignAlbumId";
+            var match = lookup?.FirstOrDefault(item =>
+                string.Equals(GetString(item, idProperty), foreignId, StringComparison.OrdinalIgnoreCase));
+            if (match is null || match.Value.ValueKind != JsonValueKind.Object) return LidarrItemStatus.NoMatch;
+            var localId = GetPositiveId(match.Value);
+            var monitored = localId.HasValue
+                && await IsMonitoredAsync(http, $"api/v1/{kind}/{localId.Value}", ct).ConfigureAwait(false);
+            return new LidarrItemStatus(true, true, true, localId.HasValue, monitored);
+        }, ct);
+
+    public void InvalidateSearchHitStatuses()
+    {
+        lock (_statusCacheLock)
+        {
+            _searchStatusEpoch++;
+            foreach (var key in _statusCache.Keys.Where(key => key.StartsWith("lidarr:", StringComparison.Ordinal)))
+                _statusCache.TryRemove(key, out _);
+        }
+    }
+
+    private void CacheStatus(string key, LidarrItemStatus status, TimeSpan lifetime, long epoch)
+    {
+        lock (_statusCacheLock)
+        {
+            if (epoch == _searchStatusEpoch)
+                _statusCache[key] = new CachedStatus(DateTime.UtcNow + lifetime, status);
+        }
     }
 
     public Task<LidarrItemStatus> GetArtistStatusAsync(string artistName, CancellationToken ct) =>
@@ -96,14 +188,19 @@ public class LidarrClient
         if (cfg is null || string.IsNullOrWhiteSpace(cfg.LidarrBaseUrl) || string.IsNullOrWhiteSpace(cfg.LidarrApiKey))
             return LidarrItemStatus.NotConfigured;
 
-        if (_statusCache.TryGetValue(key, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
-            return cached.Status;
+        long statusEpoch;
+        lock (_statusCacheLock)
+        {
+            if (_statusCache.TryGetValue(key, out var cached) && cached.ExpiresUtc > DateTime.UtcNow)
+                return cached.Status;
+            statusEpoch = _searchStatusEpoch;
+        }
 
         try
         {
             using var http = MakeClient();
             var status = await getStatus(http).ConfigureAwait(false);
-            _statusCache[key] = new CachedStatus(DateTime.UtcNow + StatusCacheLifetime, status);
+            CacheStatus(key, status, StatusCacheLifetime, statusEpoch);
             return status;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -114,7 +211,7 @@ public class LidarrClient
         {
             _log.LogWarning(ex, "Could not query Lidarr match status for {Key}.", key);
             var status = LidarrItemStatus.Unavailable;
-            _statusCache[key] = new CachedStatus(DateTime.UtcNow + TimeSpan.FromSeconds(10), status);
+            CacheStatus(key, status, TimeSpan.FromSeconds(10), statusEpoch);
             return status;
         }
     }
@@ -134,7 +231,7 @@ public class LidarrClient
 
     private readonly record struct CachedStatus(DateTime ExpiresUtc, LidarrItemStatus Status);
 
-    public async Task<RequestResult> AddArtistByNameAsync(string artistName, CancellationToken ct)
+    public async Task<RequestResult> AddArtistByNameAsync(string artistName, CancellationToken ct, string? foreignId = null)
     {
         var cfg = Plugin.Instance!.Configuration;
         if (string.IsNullOrWhiteSpace(cfg.LidarrBaseUrl) || string.IsNullOrWhiteSpace(cfg.LidarrApiKey))
@@ -142,11 +239,13 @@ public class LidarrClient
 
         using var http = MakeClient();
         var lookup = await http.GetFromJsonAsync<List<JsonElement>>(
-            $"api/v1/artist/lookup?term={Uri.EscapeDataString(artistName)}", JsonOpts, ct).ConfigureAwait(false);
+            $"api/v1/artist/lookup?term={Uri.EscapeDataString(foreignId is null ? artistName : "lidarr:" + foreignId)}", JsonOpts, ct).ConfigureAwait(false);
         var normalizedName = NormalizeName(artistName);
         var matches = lookup?.Where(item =>
                 item.TryGetProperty("artistName", out var name)
-                && string.Equals(NormalizeName(name.GetString() ?? string.Empty), normalizedName, StringComparison.Ordinal))
+                && (foreignId is null
+                    ? string.Equals(NormalizeName(name.GetString() ?? string.Empty), normalizedName, StringComparison.Ordinal)
+                    : string.Equals(GetString(item, "foreignArtistId"), foreignId, StringComparison.OrdinalIgnoreCase)))
             .ToList() ?? new();
 
         if (matches.Count != 1)
@@ -157,8 +256,6 @@ public class LidarrClient
         var match = matches[0];
         if (!match.TryGetProperty("foreignArtistId", out var foreignIdEl) || string.IsNullOrWhiteSpace(foreignIdEl.GetString()))
             return RequestResult.Fail("Lidarr's artist result has no MusicBrainz ID.");
-        var foreignId = foreignIdEl.GetString()!;
-
         if (match.TryGetProperty("id", out var localArtistId)
             && localArtistId.ValueKind == JsonValueKind.Number
             && localArtistId.GetInt32() > 0)
@@ -232,10 +329,13 @@ public class LidarrClient
     public Task<RequestResult> AddAlbumByMbidAsync(string releaseGroupMbid, CancellationToken ct) =>
         AddAlbumAsync(releaseGroupMbid, freeText: null, expectedArtist: null, expectedAlbum: null, ct);
 
+    public Task<RequestResult> AddAlbumFromLidarrSearchAsync(string releaseGroupMbid, CancellationToken ct) =>
+        AddAlbumAsync(releaseGroupMbid, freeText: null, expectedArtist: null, expectedAlbum: null, ct, lidarrLookup: true);
+
     public Task<RequestResult> AddAlbumByTextAsync(string artist, string album, CancellationToken ct) =>
         AddAlbumAsync(matchMbid: null, freeText: $"{artist} {album}".Trim(), expectedArtist: artist, expectedAlbum: album, ct);
 
-    private async Task<RequestResult> AddAlbumAsync(string? matchMbid, string? freeText, string? expectedArtist, string? expectedAlbum, CancellationToken ct)
+    private async Task<RequestResult> AddAlbumAsync(string? matchMbid, string? freeText, string? expectedArtist, string? expectedAlbum, CancellationToken ct, bool lidarrLookup = false)
     {
         var cfg = Plugin.Instance!.Configuration;
         if (string.IsNullOrWhiteSpace(cfg.LidarrBaseUrl) || string.IsNullOrWhiteSpace(cfg.LidarrApiKey))
@@ -252,7 +352,7 @@ public class LidarrClient
         // "The Greatest Showman Soundtrack" returns the right release).
         var queries = new List<string>();
         if (!string.IsNullOrEmpty(matchMbid))
-            queries.Add(matchMbid);
+            queries.Add(lidarrLookup ? "lidarr:" + matchMbid : matchMbid);
         else
         {
             if (!string.IsNullOrWhiteSpace(freeText)) queries.Add(freeText!);
@@ -648,9 +748,10 @@ public class LidarrClient
         // Direct MBID match takes precedence.
         if (!string.IsNullOrEmpty(matchMbid))
         {
-            return lookup.FirstOrDefault(e =>
-                e.TryGetProperty("foreignAlbumId", out var fid)
-                && string.Equals(fid.GetString(), matchMbid, StringComparison.OrdinalIgnoreCase));
+            foreach (var item in lookup)
+                if (string.Equals(GetString(item, "foreignAlbumId"), matchMbid, StringComparison.OrdinalIgnoreCase))
+                    return item;
+            return null;
         }
 
         if (string.IsNullOrEmpty(expectedArtist) || string.IsNullOrEmpty(expectedAlbum)) return null;

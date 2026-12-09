@@ -35,12 +35,15 @@ The plugin runs on the Jellyfin server. Feature requirements are listed
 below; optional companions are not installed by the catalog.
 
 ### 1. Discovery search — find music you don't currently have in your library
-Type anything into Jellyfin's search bar. Alongside the tracks already
-in your library, you'll see hits from **Deezer**, **iTunes
-Search API**, and **MusicBrainz**. They're labeled visually so you know
-they're not in your library yet.
-- **Needs:** nothing extra. Built into the plugin itself, queries
-  public/no-auth APIs at search time.
+Type into Jellyfin Web's search bar to discover music alongside your library
+results. Choose a search source in the plugin settings:
+- **Lidarr catalog** (default, including existing installations): searches
+  artists and albums, including those not yet added to Lidarr. It does not
+  search songs. Lidarr must be configured and reachable. Discovery results
+  appear in Jellyfin Web; standard searches in other clients do not include
+  Lidarr catalog results.
+- **Deezer and iTunes**: searches artists, albums and songs using Deezer and,
+  when enabled, iTunes.
 
   Local artists and albums without playable local tracks can also appear in
   discovery, alongside their unchanged library cards. Search results are cached
